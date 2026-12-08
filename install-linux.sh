@@ -10,7 +10,7 @@ install_deps() {
         echo "[1/4] Detected Void Linux (xbps). Installing dependencies..."
         sudo xbps-install -Sy base-devel pkg-config curl openssl-devel \
             alsa-lib-devel SDL2-devel ffmpeg-devel clang libX11-devel \
-            libXcursor-devel libXrandr-devel libXi-devel mesa-devel
+            libXcursor-devel libXrandr-devel libXi-devel MesaLib-devel
     elif command -v pacman >/dev/null 2>&1; then
         echo "[1/4] Detected Arch Linux (pacman). Installing dependencies..."
         sudo pacman -S --needed --noconfirm base-devel pkgconf curl openssl \
