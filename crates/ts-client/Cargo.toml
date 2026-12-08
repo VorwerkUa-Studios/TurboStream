@@ -1,0 +1,43 @@
+[package]
+name = "ts-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+ts-protocol = { path = "../ts-protocol" }
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+cpal.workspace = true
+opus.workspace = true
+serde.workspace = true
+serde_json = "1"
+bincode.workspace = true
+eframe.workspace = true
+toml.workspace = true
+directories.workspace = true
+
+# SDL2 for zero-latency hardware YUV rendering and input grab
+ringbuf = "0.5.2"
+
+[target.'cfg(not(windows))'.dependencies]
+sdl2 = "0.38.0"
+
+[target.'cfg(windows)'.dependencies]
+sdl2 = { version = "0.38.0", features = ["bundled", "static-link"] }
+
+# Linux Video Decoder (NVDEC / VAAPI / Vulkan / CPU via FFmpeg)
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = "7.0.0"
+
+# Windows Native Video Decoder (Media Foundation D3D11/DXVA2/CPU, zero external DLLs)
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+]

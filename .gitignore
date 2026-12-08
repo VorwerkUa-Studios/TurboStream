@@ -1,0 +1,11 @@
+target/
+Cargo.lock
+*.key
+*.log
+*.old
+*.bak
+ts-host.exe
+ts-client.exe
+client_secret.txt
+host.toml
+client.toml

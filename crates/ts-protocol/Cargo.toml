@@ -1,0 +1,25 @@
+[package]
+name = "ts-protocol"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+bincode.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+kcp.workspace = true
+tracing.workspace = true
+bitflags = "2.13.2"
+socket2 = { version = "0.6.5", features = ["all"] }
+futures = "0.3.34"
+opus.workspace = true
+chacha20poly1305.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+subtle.workspace = true
+toml.workspace = true
+directories.workspace = true

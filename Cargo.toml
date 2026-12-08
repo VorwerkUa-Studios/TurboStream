@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ts-protocol",
+    "crates/ts-host",
+    "crates/ts-client",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+authors = ["TurboStream Contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Серіалізація
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+
+# Логування
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Помилки
+anyhow = "1"
+thiserror = "2"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Мережа
+kcp = "0.5"
+
+# Аудіо кодек
+opus = "0.4"
+
+# Аудіо I/O (кросплатформа)
+cpal = "0.18"
+
+# Криптографія (чистий Rust)
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+subtle = "2.6"
+
+# GUI та конфігурація
+eframe = "0.31"
+toml = "0.8"
+directories = "6"
+
+[patch.crates-io]
+nvidia-video-codec-sdk = { path = "crates/nvidia-video-codec-sdk" }
