@@ -149,6 +149,44 @@ struct SharedHostState {
     live_controller: Mutex<Option<HostStreamController>>,
     video_caps: HostVideoCapabilities,
     cached_devices: Mutex<(Instant, Vec<DisplayEntry>, Vec<String>)>,
+    last_telemetry_sample: Mutex<(Instant, u64, u64)>,
+}
+
+/// Select the negotiated stream codec.
+/// Client's explicit codec choice (or LegacyLowSpec safety cap) takes priority over
+/// host defaults so low-spec laptops are never forced onto HEVC/AV1 by a modern host.
+fn select_negotiated_codec(
+    host_codecs: &[VideoCodec],
+    host_pref: VideoCodec,
+    host_preset: QualityPreset,
+    req: &HandshakeRequest,
+) -> VideoCodec {
+    if req.preferred_codec != VideoCodec::Auto
+        && host_codecs.contains(&req.preferred_codec)
+        && (req.supported_codecs.is_empty() || req.supported_codecs.contains(&req.preferred_codec))
+    {
+        return req.preferred_codec;
+    }
+
+    if (req.quality_preset == QualityPreset::LegacyLowSpec
+        || host_preset == QualityPreset::LegacyLowSpec)
+        && host_codecs.contains(&VideoCodec::H264)
+    {
+        return VideoCodec::H264;
+    }
+
+    if host_pref != VideoCodec::Auto
+        && host_codecs.contains(&host_pref)
+        && req.supported_codecs.contains(&host_pref)
+    {
+        return host_pref;
+    }
+
+    req.supported_codecs
+        .iter()
+        .find(|c| host_codecs.contains(c))
+        .copied()
+        .unwrap_or(VideoCodec::H264)
 }
 
 impl HostAuthProvider for SharedHostState {
@@ -204,25 +242,8 @@ impl HostAuthProvider for SharedHostState {
         let cfg = self.config.lock().unwrap().clone();
         let host_codecs = self.video_caps.supported_codecs();
 
-        // Determine codec: explicit client/host preference -> best common codec
-        let requested_pref = if cfg.preferred_codec != VideoCodec::Auto {
-            cfg.preferred_codec
-        } else {
-            req.preferred_codec
-        };
-
-        let chosen_codec = if requested_pref != VideoCodec::Auto
-            && host_codecs.contains(&requested_pref)
-            && req.supported_codecs.contains(&requested_pref)
-        {
-            requested_pref
-        } else {
-            req.supported_codecs
-                .iter()
-                .find(|c| host_codecs.contains(c))
-                .copied()
-                .unwrap_or(VideoCodec::H264)
-        };
+        let chosen_codec =
+            select_negotiated_codec(&host_codecs, cfg.preferred_codec, cfg.quality_preset, req);
 
         // Determine preset-based FPS / Bitrate if Auto
         let (fps, bitrate) = match (req.quality_preset, cfg.quality_preset) {
@@ -339,6 +360,7 @@ async fn async_main(args: Args) -> Result<()> {
             Vec::new(),
             Vec::new(),
         )),
+        last_telemetry_sample: Mutex::new((Instant::now(), 0, 0)),
     });
 
     // Start secured Named Pipe IPC server for Host GUI
@@ -402,6 +424,7 @@ async fn async_main(args: Args) -> Result<()> {
 
         {
             *state.active_client_id.lock().unwrap() = req.client_id.clone();
+            *state.last_telemetry_sample.lock().unwrap() = (Instant::now(), 0, 0);
             *state.active_client.lock().unwrap() = Some(ActiveClientInfo {
                 label: client_label.clone(),
                 ip: client_tcp_addr.ip().to_string(),
@@ -409,6 +432,9 @@ async fn async_main(args: Args) -> Result<()> {
                 fps: negotiated.fps,
                 bitrate_mbps: negotiated.bitrate,
                 resolution: format!("{}x{}", negotiated.host_width, negotiated.host_height),
+                actual_fps: 0,
+                nacks_per_sec: 0,
+                idrs_total: 0,
             });
         }
 
@@ -457,6 +483,7 @@ async fn async_main(args: Args) -> Result<()> {
             video_gen: Arc::new(AtomicU64::new(1)),
             force_idr,
             audio: audio_sys.as_ref().map(|a| a.controller()),
+            telemetry: Arc::new(streaming::HostStreamTelemetry::default()),
         };
         *state.live_controller.lock().unwrap() = Some(controller.clone());
 
@@ -616,10 +643,27 @@ fn handle_ipc_request(state: &SharedHostState, req: IpcRequest) -> IpcResponse {
                 }
             };
 
+            let mut active_client = state.active_client.lock().unwrap().clone();
+            if let (Some(cli), Some(ctrl)) =
+                (&mut active_client, &*state.live_controller.lock().unwrap())
+            {
+                let frames_now = ctrl.telemetry.frames_sent.load(Ordering::Relaxed);
+                let nacks_now = ctrl.telemetry.nacks_served.load(Ordering::Relaxed);
+                let idrs_now = ctrl.telemetry.idrs_sent.load(Ordering::Relaxed);
+                let mut sample = state.last_telemetry_sample.lock().unwrap();
+                let elapsed = sample.0.elapsed().as_secs_f64();
+                if elapsed >= 0.2 {
+                    cli.actual_fps = ((frames_now.saturating_sub(sample.1)) as f64 / elapsed).round() as u32;
+                    cli.nacks_per_sec = ((nacks_now.saturating_sub(sample.2)) as f64 / elapsed).round() as u32;
+                    *sample = (Instant::now(), frames_now, nacks_now);
+                }
+                cli.idrs_total = idrs_now;
+            }
+
             IpcResponse::Status(HostRuntimeStatus {
                 running_as_system: service::is_system(),
                 is_elevated: service::is_elevated(),
-                active_client: state.active_client.lock().unwrap().clone(),
+                active_client,
                 active_pin,
                 pin_ttl_secs,
                 supported_codecs: state.video_caps.supported_codecs(),
@@ -655,9 +699,16 @@ fn handle_ipc_request(state: &SharedHostState, req: IpcRequest) -> IpcResponse {
                 if new_cfg.preferred_codec != VideoCodec::Auto {
                     v.codec = new_cfg.preferred_codec;
                 }
+                let updated_codec = v.codec;
                 v.preset = new_cfg.quality_preset;
                 drop(v);
                 ctrl.video_gen.fetch_add(1, Ordering::SeqCst);
+
+                if let Some(ref mut cli) = *state.active_client.lock().unwrap() {
+                    cli.fps = new_cfg.fps;
+                    cli.bitrate_mbps = new_cfg.bitrate_mbps;
+                    cli.codec = updated_codec;
+                }
 
                 if let Some(ref a) = ctrl.audio {
                     a.set_audio_device(new_cfg.audio_device.clone());
@@ -842,4 +893,79 @@ fn uninstall_autostart() -> Result<()> {
     service::uninstall_system_service()?;
     println!("✅ TurboStreamHost service removed.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_negotiated_codec;
+    use ts_protocol::{HandshakeMode, HandshakeRequest, HardwareTier, QualityPreset, VideoCodec};
+
+    fn dummy_req(
+        supported: Vec<VideoCodec>,
+        preferred: VideoCodec,
+        preset: QualityPreset,
+    ) -> HandshakeRequest {
+        HandshakeRequest {
+            magic: 0,
+            version: 3,
+            mode: HandshakeMode::Stream,
+            client_nonce: [0u8; 32],
+            client_id: None,
+            supported_codecs: supported,
+            preferred_codec: preferred,
+            quality_preset: preset,
+            hardware_tier: HardwareTier::Balanced,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 15,
+            udp_port: 9871,
+        }
+    }
+
+    #[test]
+    fn client_explicit_h264_overrides_host_hevc() {
+        let host_codecs = vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        let req = dummy_req(
+            vec![VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::H264,
+            QualityPreset::Balanced,
+        );
+        assert_eq!(
+            select_negotiated_codec(&host_codecs, VideoCodec::Hevc, QualityPreset::Balanced, &req),
+            VideoCodec::H264
+        );
+    }
+
+    #[test]
+    fn legacy_preset_forces_h264_when_client_codec_is_auto() {
+        let host_codecs = vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        let req = dummy_req(
+            vec![VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::Auto,
+            QualityPreset::LegacyLowSpec,
+        );
+        assert_eq!(
+            select_negotiated_codec(&host_codecs, VideoCodec::Hevc, QualityPreset::Auto, &req),
+            VideoCodec::H264
+        );
+    }
+
+    #[test]
+    fn auto_client_uses_best_common_or_host_preference() {
+        let host_codecs = vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        let req = dummy_req(
+            vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::Auto,
+            QualityPreset::UltraLowLatency,
+        );
+        assert_eq!(
+            select_negotiated_codec(&host_codecs, VideoCodec::Auto, QualityPreset::Auto, &req),
+            VideoCodec::Av1
+        );
+        assert_eq!(
+            select_negotiated_codec(&host_codecs, VideoCodec::Hevc, QualityPreset::Auto, &req),
+            VideoCodec::Hevc
+        );
+    }
 }

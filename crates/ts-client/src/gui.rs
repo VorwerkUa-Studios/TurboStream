@@ -11,6 +11,19 @@ use ts_protocol::{
     SavedHostProfile, VideoCodec,
 };
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClientLiveTelemetry {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: u32,
+    pub actual_fps: u32,
+    pub bitrate_mbps: u32,
+    pub decoder_backend: String,
+    pub nacks_per_sec: u32,
+    pub idrs_total: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientLiveIpc {
     SetAudioOutput(String, bool /* auto_switch */),
@@ -70,6 +83,7 @@ struct ClientGuiApp {
     // Active child stream process
     stream_child: Option<Child>,
     stream_last_err: Arc<Mutex<Option<String>>>,
+    live_telemetry: Arc<Mutex<Option<ClientLiveTelemetry>>>,
     live_display_idx: u32,
     live_bitrate: u32,
     live_fps: u32,
@@ -109,6 +123,7 @@ impl ClientGuiApp {
             form_windowed: false,
             stream_child: None,
             stream_last_err: Arc::new(Mutex::new(None)),
+            live_telemetry: Arc::new(Mutex::new(None)),
             live_display_idx: 0,
             live_bitrate: default_bitrate,
             live_fps: default_fps,
@@ -206,6 +221,7 @@ impl ClientGuiApp {
             return;
         };
         *self.stream_last_err.lock().unwrap() = None;
+        *self.live_telemetry.lock().unwrap() = None;
         match Command::new(exe)
             .args(["--stream", "--profile-id", profile_id])
             .stdin(Stdio::piped())
@@ -215,12 +231,19 @@ impl ClientGuiApp {
         {
             Ok(mut child) => {
                 let err_buf = self.stream_last_err.clone();
+                let tele_buf = self.live_telemetry.clone();
                 if let Some(stdout) = child.stdout.take() {
                     let err_buf_out = err_buf.clone();
                     std::thread::spawn(move || {
                         use std::io::BufRead;
                         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
                             let trimmed = line.trim();
+                            if let Some(json) = trimmed.strip_prefix("TS_TELEMETRY:") {
+                                if let Ok(t) = serde_json::from_str::<ClientLiveTelemetry>(json) {
+                                    *tele_buf.lock().unwrap() = Some(t);
+                                }
+                                continue;
+                            }
                             if !trimmed.is_empty() && (trimmed.contains("Error") || trimmed.contains("ERROR") || trimmed.contains("failed") || trimmed.contains("Missing")) {
                                 *err_buf_out.lock().unwrap() = Some(trimmed.to_string());
                             }
@@ -266,6 +289,7 @@ impl eframe::App for ClientGuiApp {
         if let Some(ref mut child) = self.stream_child {
             if let Ok(Some(status)) = child.try_wait() {
                 self.stream_child = None;
+                *self.live_telemetry.lock().unwrap() = None;
                 let detail = self.stream_last_err.lock().unwrap().take();
                 *self.status_msg.lock().unwrap() = Some((
                     status.success(),
@@ -575,7 +599,37 @@ impl ClientGuiApp {
         if is_streaming {
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.heading("Live Stream Controls (Applied Immediately on Host)");
+                ui.heading("Live Stream Controls & Telemetry");
+                if let Some(t) = self.live_telemetry.lock().unwrap().clone() {
+                    ui.label(format!(
+                        "Stream: {}x{} | {} | Target {} fps (Actual {} fps) | {} Mbps",
+                        t.width, t.height, t.codec, t.target_fps, t.actual_fps, t.bitrate_mbps
+                    ));
+                    ui.horizontal(|ui| {
+                        let is_sw = t.decoder_backend.contains("Software");
+                        ui.label("Active Decoder:");
+                        if is_sw {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(231, 76, 60),
+                                format!("{} (WARNING: high CPU! Switch Codec to H.264)", t.decoder_backend),
+                            );
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(46, 204, 113),
+                                &t.decoder_backend,
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Network: {} NACKs/s | {} Keyframes (IDR)", t.nacks_per_sec, t.idrs_total));
+                        if t.nacks_per_sec > 15 {
+                            ui.colored_label(egui::Color32::from_rgb(241, 196, 15), "(Packet loss)");
+                        }
+                    });
+                    ui.add_space(4.0);
+                } else {
+                    ui.weak("Connecting / waiting for stream telemetry...");
+                }
                 ui.horizontal(|ui| {
                     ui.label("Bitrate (Mbps):");
                     if ui.add(egui::Slider::new(&mut self.live_bitrate, 2..=120)).changed() {

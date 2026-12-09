@@ -35,12 +35,20 @@ pub struct LiveVideoConfig {
     pub preset: QualityPreset,
 }
 
+#[derive(Debug, Default)]
+pub struct HostStreamTelemetry {
+    pub frames_sent: AtomicU64,
+    pub idrs_sent: AtomicU64,
+    pub nacks_served: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct HostStreamController {
     pub video_cfg: Arc<Mutex<LiveVideoConfig>>,
     pub video_gen: Arc<AtomicU64>,
     pub force_idr: Arc<AtomicBool>,
     pub audio: Option<HostAudioController>,
+    pub telemetry: Arc<HostStreamTelemetry>,
 }
 
 impl HostStreamController {
@@ -285,6 +293,10 @@ pub async fn video_send_loop_with_cipher(
                                 if batch_tx.blocking_send(sealed_batch).is_err() {
                                     break;
                                 }
+                                ctrl_cap.telemetry.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                if encoded.is_keyframe {
+                                    ctrl_cap.telemetry.idrs_sent.fetch_add(1, Ordering::Relaxed);
+                                }
                                 frame_id += 1;
                             }
                         }
@@ -512,7 +524,9 @@ pub async fn recv_loop(
                                 if pkt.len() >= 4 {
                                     let pkt_seq = u16::from_be_bytes([pkt[2], pkt[3]]);
                                     if pkt_seq == missing_seq {
-                                        let _ = socket.send_to(&pkt, client_addr).await;
+                                        if socket.send_to(&pkt, client_addr).await.is_ok() {
+                                            controller.telemetry.nacks_served.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }

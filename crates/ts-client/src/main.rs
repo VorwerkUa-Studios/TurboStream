@@ -3,7 +3,7 @@ pub mod gui;
 pub mod video;
 
 use crate::audio::{AudioSettings, AudioSystem};
-use crate::gui::ClientLiveIpc;
+use crate::gui::{ClientLiveIpc, ClientLiveTelemetry};
 use crate::video::decoder::{probe_client_capabilities, DecodedFrame, VideoDecoder};
 use ts_protocol::{
     client_handshake, load_client_config, HandshakeMode, HandshakeRequest, HostControlCommand,
@@ -19,7 +19,8 @@ use clap::Parser;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn map_sdl_scancode_to_win(scancode: sdl2::keyboard::Scancode) -> Option<(u16, u16, bool)> {
     use sdl2::keyboard::Scancode;
@@ -160,6 +161,12 @@ struct Args {
     profile_id: Option<String>,
 }
 
+struct ClientTelemetryCounters {
+    decoder_backend: Mutex<String>,
+    nacks_sent: AtomicU64,
+    idrs_requested: AtomicU64,
+}
+
 /// Receive UDP packets, demux by channel, send video frames to render channel
 async fn recv_loop(
     socket: Arc<UdpSocket>,
@@ -174,11 +181,13 @@ async fn recv_loop(
     host_w: u32,
     host_h: u32,
     force_software: bool,
+    telemetry: Arc<ClientTelemetryCounters>,
 ) -> Result<()> {
     use ts_protocol::audio_channel::AudioFecDecoder;
     let mut buf = [0u8; 65536];
     let (h264_tx, mut h264_rx) = mpsc::channel::<Vec<u8>>(128);
     let video_tx_clone = video_tx.clone();
+    let tele_dec = telemetry.clone();
     std::thread::Builder::new()
         .name("video-decoder".into())
         .spawn(move || {
@@ -194,6 +203,7 @@ async fn recv_loop(
                     return;
                 }
             };
+            *tele_dec.decoder_backend.lock().unwrap() = decoder.backend_name().to_string();
 
             while let Some(nal_data) = h264_rx.blocking_recv() {
                 let recycled = recycle_rx.try_recv().ok();
@@ -256,7 +266,9 @@ async fn recv_loop(
                             nack_header.encode(&mut nack_pkt).unwrap();
                             nack_pkt[PacketHeader::SIZE..].copy_from_slice(&missing_seq.to_be_bytes());
                             if let Ok(sealed) = cipher.seal_packet(&nack_pkt) {
-                                let _ = socket.send_to(&sealed, host_addr).await;
+                                if socket.send_to(&sealed, host_addr).await.is_ok() {
+                                    telemetry.nacks_sent.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -343,7 +355,9 @@ async fn recv_loop(
                         let mut idr_pkt = vec![0u8; PacketHeader::SIZE];
                         idr_header.encode(&mut idr_pkt).unwrap();
                         if let Ok(sealed) = cipher.seal_packet(&idr_pkt) {
-                            let _ = socket.send_to(&sealed, host_addr).await;
+                            if socket.send_to(&sealed, host_addr).await.is_ok() {
+                                telemetry.idrs_requested.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -694,6 +708,12 @@ async fn run_stream(args: Args) -> Result<()> {
     let neg_codec = negotiated.codec;
     let host_w = negotiated.host_width.max(640);
     let host_h = negotiated.host_height.max(480);
+    let telemetry = Arc::new(ClientTelemetryCounters {
+        decoder_backend: Mutex::new("Initializing...".into()),
+        nacks_sent: AtomicU64::new(0),
+        idrs_requested: AtomicU64::new(0),
+    });
+    let telemetry_recv = telemetry.clone();
     let recv_handle = tokio::spawn(async move {
         if let Err(e) = recv_loop(
             socket_clone,
@@ -708,6 +728,7 @@ async fn run_stream(args: Args) -> Result<()> {
             host_w,
             host_h,
             force_sw,
+            telemetry_recv,
         )
         .await
         {
@@ -779,6 +800,10 @@ async fn run_stream(args: Args) -> Result<()> {
     let mut last_client_clipboard = clipboard_util.clipboard_text().unwrap_or_default().replace("\r\n", "\n");
 
     info!("SDL2 ready! Shortcuts:\n  - Ctrl+Alt+Q: Exit stream\n  - Shift+F11: Toggle fullscreen/windowed\n  - Ctrl+Alt+M: Toggle mouse capture\n  - Ctrl+Alt+G: Toggle keyboard grab\n  - Ctrl+Alt+U: Toggle mic mute");
+
+    let mut frames_rendered_window: u64 = 0;
+    let mut last_nack_count: u64 = 0;
+    let mut last_tele_emit = std::time::Instant::now();
 
     'running: loop {
         if disconnect_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1005,9 +1030,34 @@ async fn run_stream(args: Args) -> Result<()> {
             canvas.clear();
             let _ = canvas.copy(&texture, None, None);
             canvas.present();
+            frames_rendered_window += 1;
         } else {
             // No frame ready yet: 1ms sleep to yield CPU and poll inputs responsively
             std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let tele_elapsed = last_tele_emit.elapsed();
+        if args.stream && tele_elapsed >= std::time::Duration::from_secs(1) {
+            let secs = tele_elapsed.as_secs_f64().max(0.1);
+            let nacks_now = telemetry.nacks_sent.load(Ordering::Relaxed);
+            let idrs_now = telemetry.idrs_requested.load(Ordering::Relaxed);
+            let tele = ClientLiveTelemetry {
+                codec: negotiated.codec.as_str().to_string(),
+                width: host_w,
+                height: host_h,
+                target_fps: negotiated.fps,
+                actual_fps: (frames_rendered_window as f64 / secs).round() as u32,
+                bitrate_mbps: negotiated.bitrate,
+                decoder_backend: telemetry.decoder_backend.lock().unwrap().clone(),
+                nacks_per_sec: ((nacks_now.saturating_sub(last_nack_count)) as f64 / secs).round() as u32,
+                idrs_total: idrs_now,
+            };
+            if let Ok(json) = serde_json::to_string(&tele) {
+                println!("TS_TELEMETRY:{}", json);
+            }
+            frames_rendered_window = 0;
+            last_nack_count = nacks_now;
+            last_tele_emit = std::time::Instant::now();
         }
     }
 

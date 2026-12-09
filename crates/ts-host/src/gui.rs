@@ -380,9 +380,25 @@ impl HostGuiApp {
                 if let Some(ref cli) = st.active_client {
                     ui.label(format!("Client: {} ({})", cli.label, cli.ip));
                     ui.label(format!(
-                        "Stream: {} | {:?} | {} fps | {} Mbps",
-                        cli.resolution, cli.codec, cli.fps, cli.bitrate_mbps
+                        "Stream: {} | {} | Target {} fps (Actual {} fps) | {} Mbps",
+                        cli.resolution,
+                        cli.codec.as_str(),
+                        cli.fps,
+                        cli.actual_fps,
+                        cli.bitrate_mbps
                     ));
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "Telemetry: {} NACKs/s | {} IDRs",
+                            cli.nacks_per_sec, cli.idrs_total
+                        ));
+                        if cli.nacks_per_sec > 15 {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(241, 196, 15),
+                                "(High packet loss)",
+                            );
+                        }
+                    });
                     if ui.button("Disconnect Client").clicked() {
                         self.send_action(IpcRequest::DisconnectClient, "Client disconnected.");
                     }

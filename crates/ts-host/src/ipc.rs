@@ -38,6 +38,12 @@ pub struct ActiveClientInfo {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub resolution: String,
+    #[serde(default)]
+    pub actual_fps: u32,
+    #[serde(default)]
+    pub nacks_per_sec: u32,
+    #[serde(default)]
+    pub idrs_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -150,6 +150,7 @@ mod win_mft {
         height: u32,
         stride: usize,
         frame_index: u64,
+        backend: String,
     }
 
     unsafe impl Send for VideoDecoder {}
@@ -219,14 +220,26 @@ mod win_mft {
                 let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                 let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
+                let is_hw = has_decoder_mft(subtype, true);
+                let backend = if is_hw {
+                    "Windows MFT (Hardware)".to_string()
+                } else {
+                    "Windows MFT (Software)".to_string()
+                };
+
                 Ok(Self {
                     transform,
                     width,
                     height,
                     stride: width as usize,
                     frame_index: 0,
+                    backend,
                 })
             }
+        }
+
+        pub fn backend_name(&self) -> &str {
+            &self.backend
         }
 
         unsafe fn select_nv12_output(transform: &IMFTransform) -> Result<()> {
@@ -606,6 +619,7 @@ mod linux_ffmpeg {
         _opaque_fmt: Option<Box<ffmpeg::sys::AVPixelFormat>>,
         frame: ffmpeg::frame::Video,
         sw_frame: *mut ffmpeg::sys::AVFrame,
+        backend: String,
     }
 
     unsafe impl Send for VideoDecoder {}
@@ -631,6 +645,7 @@ mod linux_ffmpeg {
                 let mut hw_device_ctx = std::ptr::null_mut();
                 let mut hw_pix_fmt = ffmpeg::sys::AVPixelFormat::AV_PIX_FMT_NONE;
                 let mut opaque_fmt: Option<Box<ffmpeg::sys::AVPixelFormat>> = None;
+                let mut backend_label = String::from("Software CPU (FFmpeg)");
 
                 if !force_software {
                     let backends: &[(_, &[Option<&str>], _)] = &[
@@ -665,6 +680,13 @@ mod linux_ffmpeg {
                             (*raw).thread_type = 0;
                             (*raw).hw_device_ctx = ffmpeg::sys::av_buffer_ref(hw_device_ctx);
                             (*raw).get_format = Some(get_hw_format);
+                            let hw_name = match hw_type {
+                                ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => "NVDEC/CUDA",
+                                ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => "VA-API",
+                                ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN => "Vulkan Video",
+                                _ => "Hardware",
+                            };
+                            backend_label = format!("{} ({})", hw_name, dev_label);
                             tracing::info!(
                                 "Hardware decoder active: {:?} via {:?} ({})",
                                 codec,
@@ -700,8 +722,13 @@ mod linux_ffmpeg {
                     _opaque_fmt: opaque_fmt,
                     frame: ffmpeg::frame::Video::empty(),
                     sw_frame,
+                    backend: backend_label,
                 })
             }
+        }
+
+        pub fn backend_name(&self) -> &str {
+            &self.backend
         }
 
         pub fn decode_recycled(
