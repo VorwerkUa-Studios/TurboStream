@@ -69,6 +69,7 @@ struct ClientGuiApp {
 
     // Active child stream process
     stream_child: Option<Child>,
+    stream_last_err: Arc<Mutex<Option<String>>>,
     live_display_idx: u32,
     live_bitrate: u32,
     live_fps: u32,
@@ -121,6 +122,7 @@ impl ClientGuiApp {
             form_bitrate: 15,
             form_windowed: false,
             stream_child: None,
+            stream_last_err: Arc::new(Mutex::new(None)),
             live_display_idx: 0,
             live_bitrate: 15,
             live_fps: 60,
@@ -209,12 +211,39 @@ impl ClientGuiApp {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
+        *self.stream_last_err.lock().unwrap() = None;
         match Command::new(exe)
             .args(["--stream", "--profile-id", profile_id])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
         {
-            Ok(child) => {
+            Ok(mut child) => {
+                let err_buf = self.stream_last_err.clone();
+                if let Some(stdout) = child.stdout.take() {
+                    let err_buf_out = err_buf.clone();
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() && (trimmed.contains("Error") || trimmed.contains("ERROR") || trimmed.contains("failed") || trimmed.contains("Missing")) {
+                                *err_buf_out.lock().unwrap() = Some(trimmed.to_string());
+                            }
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                *err_buf.lock().unwrap() = Some(trimmed.to_string());
+                            }
+                        }
+                    });
+                }
                 self.stream_child = Some(child);
                 *self.status_msg.lock().unwrap() =
                     Some((true, "Stream launched! Use this window anytime to hot-swap audio/mic/bitrate.".into()));
@@ -243,10 +272,13 @@ impl eframe::App for ClientGuiApp {
         if let Some(ref mut child) = self.stream_child {
             if let Ok(Some(status)) = child.try_wait() {
                 self.stream_child = None;
+                let detail = self.stream_last_err.lock().unwrap().take();
                 *self.status_msg.lock().unwrap() = Some((
                     status.success(),
                     if status.success() {
                         "Stream closed cleanly.".into()
+                    } else if let Some(d) = detail {
+                        format!("Stream failed ({}): {}", status, d)
                     } else {
                         format!("Stream exited with {}.", status)
                     },

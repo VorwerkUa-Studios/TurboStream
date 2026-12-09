@@ -549,8 +549,15 @@ async fn run_stream(args: Args) -> Result<()> {
         .map(|p| p.quality_preset)
         .unwrap_or(caps.recommended_preset);
 
-    // 1. TCP Handshake
-    let udp_port: u16 = 9871;
+    // 1. Bind UDP socket first (prefer 9871, fallback to any free ephemeral port)
+    let socket = match UdpSocket::bind(("0.0.0.0", 9871)).await {
+        Ok(s) => Arc::new(s),
+        Err(_) => Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?),
+    };
+    let udp_port: u16 = socket.local_addr()?.port();
+    info!("Client UDP socket bound to port {}", udp_port);
+
+    // 2. TCP Handshake
     let req = HandshakeRequest {
         magic: HANDSHAKE_MAGIC,
         version: PROTOCOL_VERSION,
@@ -583,10 +590,6 @@ async fn run_stream(args: Args) -> Result<()> {
     let host_ip = tcp_stream.peer_addr()?.ip();
     let host_udp_addr = std::net::SocketAddr::new(host_ip, target_port + 1);
     let _tcp_keepalive = tcp_stream;
-
-    // 2. Bind UDP
-    let socket = Arc::new(UdpSocket::bind(("0.0.0.0", udp_port)).await?);
-    info!("Client UDP socket bound to port {}", udp_port);
 
     // 3. Channels
     let (video_tx, mut video_rx) = mpsc::channel::<DecodedFrame>(32);
