@@ -10,23 +10,23 @@ install_deps() {
         echo "[1/4] Detected Void Linux (xbps). Installing dependencies..."
         sudo xbps-install -Sy base-devel pkg-config curl openssl-devel \
             alsa-lib-devel SDL2-devel ffmpeg-devel clang libX11-devel \
-            libXcursor-devel libXrandr-devel libXi-devel MesaLib-devel
+            libXcursor-devel libXrandr-devel libXi-devel MesaLib-devel libva-utils
     elif command -v pacman >/dev/null 2>&1; then
         echo "[1/4] Detected Arch Linux (pacman). Installing dependencies..."
         sudo pacman -S --needed --noconfirm base-devel pkgconf curl openssl \
-            alsa-lib sdl2 ffmpeg clang libx11 libxcursor libxrandr libxi mesa
+            alsa-lib sdl2 ffmpeg clang libx11 libxcursor libxrandr libxi mesa libva-utils
     elif command -v apt-get >/dev/null 2>&1; then
         echo "[1/4] Detected Debian/Ubuntu (apt). Installing dependencies..."
         sudo apt-get update
         sudo apt-get install -y build-essential pkg-config curl libssl-dev \
             libasound2-dev libsdl2-dev libavcodec-dev libavformat-dev \
             libavutil-dev libswscale-dev libclang-dev libx11-dev \
-            libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+            libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev vainfo
     elif command -v dnf >/dev/null 2>&1; then
         echo "[1/4] Detected Fedora (dnf). Installing dependencies..."
         sudo dnf install -y gcc gcc-c++ pkg-config curl openssl-devel \
             alsa-lib-devel SDL2-devel ffmpeg-free-devel clang libX11-devel \
-            libXcursor-devel libXrandr-devel libXi-devel mesa-libGL-devel
+            libXcursor-devel libXrandr-devel libXi-devel mesa-libGL-devel libva-utils
     else
         echo "[!] Unknown package manager. Ensure SDL2, FFmpeg (dev), ALSA, and OpenGL dev packages are installed."
     fi

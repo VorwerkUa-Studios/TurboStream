@@ -299,15 +299,19 @@ impl eframe::App for ClientGuiApp {
             self.load_profile_into_form(&new_prof);
         }
 
-        // Refresh audio device list every 2 seconds so newly plugged headphones / BT appear automatically
-        if self.last_audio_scan.elapsed() >= Duration::from_secs(2) {
+        let is_streaming = self.stream_child.is_some();
+
+        // Only scan audio devices when on Audio tab so streaming never suffers PipeWire/ALSA probes
+        if self.tab == Tab::AudioDevices && self.last_audio_scan.elapsed() >= Duration::from_secs(4) {
             self.audio_devs = enumerate_audio_devices();
             self.last_audio_scan = Instant::now();
         }
 
-        ctx.request_repaint_after(Duration::from_millis(400));
-
-        let is_streaming = self.stream_child.is_some();
+        ctx.request_repaint_after(if is_streaming {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(500)
+        });
 
         egui::TopBottomPanel::top("client_top").show(ctx, |ui| {
             ui.add_space(6.0);

@@ -214,6 +214,7 @@ impl AudioSystem {
 
                     if let Ok(stream) = stream_res {
                         if stream.play().is_ok() {
+                            let mut last_default_check = std::time::Instant::now();
                             while running_out.load(Ordering::SeqCst) {
                                 if err_rx.try_recv().is_ok() {
                                     break;
@@ -221,23 +222,26 @@ impl AudioSystem {
                                 if gen_out.load(Ordering::SeqCst) != cur_gen {
                                     break;
                                 }
-                                // If auto/default, follow Windows default output device changes automatically
-                                let latest = settings_out.lock().unwrap().clone();
-                                if latest.audio_device.eq_ignore_ascii_case("auto")
-                                    || latest.audio_device.eq_ignore_ascii_case("default")
-                                {
-                                    if let Some(now_dev) = pick_game_device(&host, &latest.audio_device) {
-                                        if now_dev.to_string() != dev_name {
-                                            tracing::info!(
-                                                "Host default audio changed: {} -> {}",
-                                                dev_name,
-                                                now_dev.to_string()
-                                            );
-                                            break;
+                                // Follow Windows default output device changes at low polling frequency (every 3s)
+                                if last_default_check.elapsed() >= std::time::Duration::from_secs(3) {
+                                    last_default_check = std::time::Instant::now();
+                                    let latest = settings_out.lock().unwrap().clone();
+                                    if latest.audio_device.eq_ignore_ascii_case("auto")
+                                        || latest.audio_device.eq_ignore_ascii_case("default")
+                                    {
+                                        if let Some(now_dev) = pick_game_device(&host, &latest.audio_device) {
+                                            if now_dev.to_string() != dev_name {
+                                                tracing::info!(
+                                                    "Host default audio changed: {} -> {}",
+                                                    dev_name,
+                                                    now_dev.to_string()
+                                                );
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(400));
+                                std::thread::sleep(std::time::Duration::from_millis(300));
                             }
                         }
                         drop(stream);

@@ -115,7 +115,6 @@ pub async fn video_send_loop_with_cipher(
             let mut has_desktop_frame = false;
             let mut consecutive_dxgi_errors: u32 = 0;
             let mut capture_opt: Option<CaptureSession> = Some(capture);
-            let mut last_desktop_sync = Instant::now();
 
             tracing::info!(
                 "Video capture started @ {}fps ({}x{}, {}, {:?})",
@@ -177,11 +176,6 @@ pub async fn video_send_loop_with_cipher(
 
                     cur_cfg = next_cfg;
                     last_gen = new_gen;
-                }
-
-                if last_desktop_sync.elapsed() >= Duration::from_millis(250) {
-                    attach_to_input_desktop();
-                    last_desktop_sync = Instant::now();
                 }
 
                 let timeout = if has_desktop_frame { 8 } else { 200 };
@@ -314,13 +308,7 @@ pub async fn video_send_loop_with_cipher(
 
                 let elapsed = frame_start.elapsed();
                 if elapsed < frame_interval {
-                    let remaining = frame_interval - elapsed;
-                    if remaining > Duration::from_millis(2) {
-                        std::thread::sleep(remaining - Duration::from_millis(2));
-                    }
-                    while frame_start.elapsed() < frame_interval {
-                        std::hint::spin_loop();
-                    }
+                    std::thread::sleep(frame_interval - elapsed);
                 }
             }
         })?;

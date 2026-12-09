@@ -135,6 +135,7 @@ struct SharedHostState {
     disconnect_notify: Notify,
     live_controller: Mutex<Option<HostStreamController>>,
     video_caps: HostVideoCapabilities,
+    cached_devices: Mutex<(Instant, Vec<DisplayEntry>, Vec<String>)>,
 }
 
 impl HostAuthProvider for SharedHostState {
@@ -306,6 +307,11 @@ async fn async_main(args: Args) -> Result<()> {
         disconnect_notify: Notify::new(),
         live_controller: Mutex::new(None),
         video_caps,
+        cached_devices: Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            Vec::new(),
+            Vec::new(),
+        )),
     });
 
     // Start secured Named Pipe IPC server for Host GUI
@@ -544,14 +550,22 @@ async fn run_ipc_server(state: Arc<SharedHostState>) {
 fn handle_ipc_request(state: &SharedHostState, req: IpcRequest) -> IpcResponse {
     match req {
         IpcRequest::GetStatus => {
-            let displays = list_displays()
-                .into_iter()
-                .map(|d| DisplayEntry {
-                    index: d.index,
-                    label: format!("Display {}: {} ({}x{})", d.index, d.name, d.width, d.height),
-                })
-                .collect();
-            let audio_outputs = enumerate_host_audio_devices().outputs;
+            // Cache DXGI display + WASAPI audio enumeration for 15s so IPC status polls never cause game micro-stutters
+            let (displays, audio_outputs) = {
+                let mut cache = state.cached_devices.lock().unwrap();
+                if cache.0.elapsed() >= Duration::from_secs(15) || cache.1.is_empty() {
+                    let d = list_displays()
+                        .into_iter()
+                        .map(|d| DisplayEntry {
+                            index: d.index,
+                            label: format!("Display {}: {} ({}x{})", d.index, d.name, d.width, d.height),
+                        })
+                        .collect();
+                    let a = enumerate_host_audio_devices().outputs;
+                    *cache = (Instant::now(), d, a);
+                }
+                (cache.1.clone(), cache.2.clone())
+            };
             let backend = if !state.video_caps.nvenc_codecs.is_empty() {
                 format!("NVENC ({:?})", state.video_caps.nvenc_codecs)
             } else {

@@ -173,7 +173,8 @@ impl HostGuiApp {
 
 impl eframe::App for HostGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_poll.elapsed() >= Duration::from_secs(1) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !minimized && self.last_poll.elapsed() >= Duration::from_secs(3) {
             self.poll_status();
             if !self.draft_dirty {
                 if let Some(ref st) = self.shared.lock().unwrap().status {
@@ -181,7 +182,11 @@ impl eframe::App for HostGuiApp {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(if minimized {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
+        });
 
         let snapshot = self.shared.lock().unwrap().clone();
 

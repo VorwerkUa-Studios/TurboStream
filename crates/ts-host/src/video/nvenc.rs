@@ -5,7 +5,7 @@ use nvidia_video_codec_sdk::{
     sys::nvEncodeAPI::{
         GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
         NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_PIC_TYPE,
-        NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_TUNING_INFO,
+        NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO,
         _NV_ENC_PIC_FLAGS,
     },
     EncodePictureParams, Encoder, EncoderInitParams,
@@ -73,9 +73,8 @@ impl NvencEncoder {
             VideoCodec::H264 | VideoCodec::Auto => NV_ENC_CODEC_H264_GUID,
         };
         let preset_guid: GUID = match preset {
-            QualityPreset::LegacyLowSpec => NV_ENC_PRESET_P3_GUID,
-            QualityPreset::UltraLowLatency => NV_ENC_PRESET_P5_GUID,
-            _ => NV_ENC_PRESET_P4_GUID,
+            QualityPreset::UltraLowLatency => NV_ENC_PRESET_P4_GUID,
+            _ => NV_ENC_PRESET_P3_GUID,
         };
 
         let cuda_ctx = CudaContext::new(0)

@@ -454,6 +454,51 @@ mod linux_ffmpeg {
         false
     }
 
+    fn probe_vaapi_codecs_with_vainfo(dev: &str) -> Option<Vec<VideoCodec>> {
+        let mut cmd = std::process::Command::new("vainfo");
+        if dev != "default" && dev.starts_with("/dev/") {
+            cmd.args(["--display", "drm", "--device", dev]);
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let has_vld = |profile: &str| {
+            text.lines()
+                .any(|l| l.contains(profile) && l.contains("VAEntrypointVLD"))
+        };
+        let mut codecs = Vec::new();
+        if has_vld("VAProfileAV1") {
+            codecs.push(VideoCodec::Av1);
+        }
+        if has_vld("VAProfileHEVCMain") {
+            codecs.push(VideoCodec::Hevc);
+        }
+        if has_vld("VAProfileH264") || codecs.is_empty() {
+            codecs.push(VideoCodec::H264);
+        }
+        Some(codecs)
+    }
+
+    fn probe_cuda_av1_support() -> bool {
+        // Query NVIDIA GPU name/generation; RTX 40xx/50xx (Ada/Blackwell) supports AV1 NVDEC
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=name", "--format=csv,noheader"])
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).to_uppercase();
+                return name.contains("RTX 40")
+                    || name.contains("RTX 50")
+                    || name.contains("RTX 60")
+                    || name.contains("ADA")
+                    || name.contains("BLACKWELL");
+            }
+        }
+        false
+    }
+
     pub fn probe() -> ClientHardwareCapabilities {
         let _ = ffmpeg::init();
 
@@ -467,7 +512,9 @@ mod linux_ffmpeg {
                 ffmpeg::sys::av_buffer_unref(&mut c);
             }
             let mut codecs = Vec::new();
-            if codec_supports_hw_type(ffmpeg::codec::Id::AV1, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA) {
+            let has_av1 = probe_cuda_av1_support()
+                && codec_supports_hw_type(ffmpeg::codec::Id::AV1, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA);
+            if has_av1 {
                 codecs.push(VideoCodec::Av1);
             }
             if codec_supports_hw_type(ffmpeg::codec::Id::HEVC, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA) {
@@ -475,7 +522,6 @@ mod linux_ffmpeg {
             }
             codecs.push(VideoCodec::H264);
 
-            let has_av1 = codecs.contains(&VideoCodec::Av1);
             return ClientHardwareCapabilities {
                 supported_codecs: codecs,
                 recommended_preset: if has_av1 {
@@ -505,24 +551,20 @@ mod linux_ffmpeg {
                 let mut c = ctx;
                 ffmpeg::sys::av_buffer_unref(&mut c);
             }
-            let mut codecs = Vec::new();
-            if codec_supports_hw_type(ffmpeg::codec::Id::AV1, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI) {
-                codecs.push(VideoCodec::Av1);
-            }
-            if codec_supports_hw_type(ffmpeg::codec::Id::HEVC, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI) {
-                codecs.push(VideoCodec::Hevc);
-            }
-            codecs.push(VideoCodec::H264);
+            // Verify actual hardware profiles via vainfo so older GPUs (e.g. Broadwell HD 5500)
+            // never claim HEVC/AV1 and accidentally fall back to slow CPU decoding!
+            let codecs = probe_vaapi_codecs_with_vainfo(&dev).unwrap_or_else(|| vec![VideoCodec::H264]);
 
-            let has_modern = codecs.contains(&VideoCodec::Av1) || codecs.contains(&VideoCodec::Hevc);
+            let has_av1 = codecs.contains(&VideoCodec::Av1);
+            let has_hevc = codecs.contains(&VideoCodec::Hevc);
             return ClientHardwareCapabilities {
                 supported_codecs: codecs,
-                recommended_preset: if has_modern {
+                recommended_preset: if has_av1 || has_hevc {
                     QualityPreset::Balanced
                 } else {
                     QualityPreset::LegacyLowSpec
                 },
-                hardware_tier: if has_modern {
+                hardware_tier: if has_av1 || has_hevc {
                     HardwareTier::Balanced
                 } else {
                     HardwareTier::Legacy

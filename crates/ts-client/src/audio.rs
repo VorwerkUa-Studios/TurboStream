@@ -217,6 +217,7 @@ impl AudioSystem {
                                 std::thread::sleep(std::time::Duration::from_millis(400));
                                 continue;
                             }
+                            let mut last_default_check = std::time::Instant::now();
                             while running_out.load(Ordering::SeqCst) {
                                 if err_rx.try_recv().is_ok() {
                                     break;
@@ -224,20 +225,23 @@ impl AudioSystem {
                                 if gen_out.load(Ordering::SeqCst) != cur_gen {
                                     break;
                                 }
-                                let latest = settings_out.lock().unwrap().clone();
-                                if latest.auto_switch && latest.output_device.eq_ignore_ascii_case("auto") {
-                                    if let Some(sys_def) = host.default_output_device() {
-                                        if sys_def.to_string() != dev_name {
-                                            tracing::info!(
-                                                "System default output changed: {} -> {}",
-                                                dev_name,
-                                                sys_def.to_string()
-                                            );
-                                            break;
+                                if last_default_check.elapsed() >= std::time::Duration::from_secs(3) {
+                                    last_default_check = std::time::Instant::now();
+                                    let latest = settings_out.lock().unwrap().clone();
+                                    if latest.auto_switch && latest.output_device.eq_ignore_ascii_case("auto") {
+                                        if let Some(sys_def) = host.default_output_device() {
+                                            if sys_def.to_string() != dev_name {
+                                                tracing::info!(
+                                                    "System default output changed: {} -> {}",
+                                                    dev_name,
+                                                    sys_def.to_string()
+                                                );
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                std::thread::sleep(std::time::Duration::from_millis(250));
                             }
                             drop(stream);
                             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -356,6 +360,7 @@ impl AudioSystem {
                                 std::thread::sleep(std::time::Duration::from_millis(500));
                                 continue;
                             }
+                            let mut last_default_check = std::time::Instant::now();
                             while running_in.load(Ordering::SeqCst) {
                                 if err_rx.try_recv().is_ok() {
                                     break;
@@ -363,20 +368,23 @@ impl AudioSystem {
                                 if gen_in.load(Ordering::SeqCst) != cur_gen {
                                     break;
                                 }
-                                let latest = settings_in.lock().unwrap().clone();
-                                if latest.auto_switch && latest.input_device.eq_ignore_ascii_case("auto") {
-                                    if let Some(sys_def) = host.default_input_device() {
-                                        if sys_def.to_string() != dev_name {
-                                            tracing::info!(
-                                                "System default mic changed: {} -> {}",
-                                                dev_name,
-                                                sys_def.to_string()
-                                            );
-                                            break;
+                                if last_default_check.elapsed() >= std::time::Duration::from_secs(3) {
+                                    last_default_check = std::time::Instant::now();
+                                    let latest = settings_in.lock().unwrap().clone();
+                                    if latest.auto_switch && latest.input_device.eq_ignore_ascii_case("auto") {
+                                        if let Some(sys_def) = host.default_input_device() {
+                                            if sys_def.to_string() != dev_name {
+                                                tracing::info!(
+                                                    "System default mic changed: {} -> {}",
+                                                    dev_name,
+                                                    sys_def.to_string()
+                                                );
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(400));
+                                std::thread::sleep(std::time::Duration::from_millis(300));
                             }
                             drop(stream);
                             std::thread::sleep(std::time::Duration::from_millis(100));
