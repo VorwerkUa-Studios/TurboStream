@@ -107,6 +107,10 @@ impl HostGuiApp {
             match send_ipc_request(req).await {
                 Ok(IpcResponse::PinGenerated { pin, ttl_secs }) => {
                     let mut st = shared.lock().unwrap();
+                    if let Some(ref mut runtime) = st.status {
+                        runtime.active_pin = Some(pin.clone());
+                        runtime.pin_ttl_secs = ttl_secs;
+                    }
                     st.last_message = Some((true, format!("Pairing PIN: {} ({}s)", pin, ttl_secs)));
                 }
                 Ok(IpcResponse::FallbackSecret(sec)) => {

@@ -3,12 +3,15 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 use ts_protocol::{HostConfig, VideoCodec};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_USER,
+};
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 
 pub const HOST_PIPE_NAME: &str = r"\\.\pipe\TurboStreamHostIpc";
 const MAX_IPC_MSG: usize = 65536;
@@ -62,14 +65,60 @@ pub enum IpcResponse {
     Error(String),
 }
 
+fn active_console_user_sid_string() -> Option<String> {
+    unsafe {
+        let session_id = WTSGetActiveConsoleSessionId();
+        if session_id == 0xFFFFFFFF {
+            return None;
+        }
+        let mut user_token = HANDLE::default();
+        if WTSQueryUserToken(session_id, &mut user_token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(user_token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(user_token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            user_token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(user_token);
+        if !ok {
+            return None;
+        }
+
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err() {
+            return None;
+        }
+        let sid_str = sid_pwstr.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
+        sid_str
+    }
+}
+
 pub fn create_restricted_pipe_server(first_instance: bool) -> Result<NamedPipeServer> {
     let mut opts = ServerOptions::new();
     opts.first_pipe_instance(first_instance);
 
-    // Restrict pipe access strictly to SYSTEM (SY) and Built-in Administrators (BA)
-    let sddl: Vec<u16> = "D:(A;;GA;;;SY)(A;;GA;;;BA)\0"
-        .encode_utf16()
-        .collect();
+    // Allow SYSTEM (SY), Administrators (BA), and the active interactive console user SID
+    // (so non-elevated Host GUI opened from Start Menu / Desktop can control the service without UAC).
+    let mut sddl_str = String::from("D:(A;;GA;;;SY)(A;;GA;;;BA)");
+    if let Some(user_sid) = active_console_user_sid_string() {
+        sddl_str.push_str(&format!("(A;;GA;;;{})", user_sid));
+    }
+    sddl_str.push('\0');
+
+    let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
 
     unsafe {
@@ -122,7 +171,23 @@ pub async fn read_ipc<R: AsyncReadExt + Unpin, T: for<'de> Deserialize<'de>>(r: 
 }
 
 pub async fn send_ipc_request(req: IpcRequest) -> Result<IpcResponse> {
-    let mut client = ClientOptions::new().open(HOST_PIPE_NAME)?;
-    write_ipc(&mut client, &req).await?;
-    read_ipc(&mut client).await
+    let mut last_err = None;
+    for _ in 0..5 {
+        match ClientOptions::new().open(HOST_PIPE_NAME) {
+            Ok(mut client) => {
+                write_ipc(&mut client, &req).await?;
+                return read_ipc(&mut client).await;
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // ERROR_PIPE_BUSY: wait briefly and retry
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow!(
+        "Named pipe busy: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
