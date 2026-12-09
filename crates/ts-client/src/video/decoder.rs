@@ -573,7 +573,7 @@ mod linux_ffmpeg {
             };
         }
 
-        // 3. Check Vulkan Video
+        // 3. Check Vulkan Video (only advertise H.264 unless HEVC/AV1 is explicitly probed)
         if let Some((ctx, dev)) = try_create_hw_device(
             ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
             &[None],
@@ -583,7 +583,7 @@ mod linux_ffmpeg {
                 ffmpeg::sys::av_buffer_unref(&mut c);
             }
             return ClientHardwareCapabilities {
-                supported_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+                supported_codecs: vec![VideoCodec::H264],
                 recommended_preset: QualityPreset::Balanced,
                 hardware_tier: HardwareTier::Balanced,
                 decoder_backend: format!("Vulkan Video ({})", dev),

@@ -52,12 +52,8 @@ pub fn spawn_input_worker() -> std::sync::mpsc::SyncSender<InputEvent> {
     std::thread::Builder::new()
         .name("ts-input-injector".into())
         .spawn(move || {
-            let mut last_desktop_check = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            crate::video::capture::attach_to_input_desktop();
             while let Ok(event) = rx.recv() {
-                if last_desktop_check.elapsed() >= std::time::Duration::from_millis(50) {
-                    crate::video::capture::attach_to_input_desktop();
-                    last_desktop_check = std::time::Instant::now();
-                }
                 if let Err(e) = inject_input(event) {
                     tracing::warn!("Input injection error: {}", e);
                 }

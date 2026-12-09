@@ -315,12 +315,13 @@ pub async fn video_send_loop_with_cipher(
 
     while let Some(sealed_batch) = batch_rx.recv().await {
         let num_packets = sealed_batch.len();
-        for (i, (seq, sealed_pkt)) in sealed_batch.into_iter().enumerate() {
-            {
-                let mut h = history.write().unwrap();
-                h[(seq as usize) % 4096] = Some(sealed_pkt.clone());
+        {
+            let mut h = history.write().unwrap();
+            for (seq, sealed_pkt) in &sealed_batch {
+                h[(*seq as usize) % 4096] = Some(sealed_pkt.clone());
             }
-
+        }
+        for (i, (_seq, sealed_pkt)) in sealed_batch.into_iter().enumerate() {
             if let Err(e) = socket.send_to(&sealed_pkt, client_addr).await {
                 tracing::warn!("UDP send error: {}", e);
             }
