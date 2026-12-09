@@ -378,7 +378,7 @@ pub fn run_service_dispatcher(worker_args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn install_system_service(port: u16, bitrate: u32, fps: u32, bind: &str) -> Result<PathBuf> {
+pub fn install_system_service(_port: u16, _bitrate: u32, _fps: u32, _bind: &str) -> Result<PathBuf> {
     use std::process::Command;
 
     // 1. Copy binary to C:\Program Files\TurboStream\ts-host.exe (protected from non-admin tampering)
@@ -386,12 +386,25 @@ pub fn install_system_service(port: u16, bitrate: u32, fps: u32, bind: &str) -> 
     let current_exe = std::env::current_exe()?;
     let target_exe = PathBuf::from(INSTALLED_EXE_PATH);
 
-    // Stop existing service & legacy scheduled task before replacing binary
+    // Disable failure recovery before stopping so SCM doesn't race-restart during update
+    let _ = Command::new("sc")
+        .args(["failure", SERVICE_NAME, "reset=", "0", "actions=", ""])
+        .output();
     let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
     let _ = Command::new("schtasks")
         .args(["/Delete", "/TN", SERVICE_NAME, "/F"])
         .output();
-    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    // Wait up to 5s for service and worker processes to fully stop
+    for _ in 0..10 {
+        if let Ok(q) = Command::new("sc").args(["query", SERVICE_NAME]).output() {
+            let txt = String::from_utf8_lossy(&q.stdout);
+            if txt.contains("STOPPED") || !q.status.success() {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 
     if current_exe != target_exe {
         std::fs::copy(&current_exe, &target_exe)?;
@@ -399,38 +412,43 @@ pub fn install_system_service(port: u16, bitrate: u32, fps: u32, bind: &str) -> 
 
     // Remove existing service definition cleanly if present
     let _ = Command::new("sc").args(["delete", SERVICE_NAME]).output();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::thread::sleep(std::time::Duration::from_millis(800));
 
-    let bin_path = format!(
-        "\"{}\" --service --port {} --bitrate {} --fps {} --bind {}",
-        target_exe.display(),
-        port,
-        bitrate,
-        fps,
-        bind
-    );
+    // Do NOT hardcode --port/--bitrate/--fps/--bind in binPath so C:\ProgramData\TurboStream\host.toml
+    // remains the single source of truth across restarts and reboots.
+    let bin_path = format!("\"{}\" --service", target_exe.display());
 
-    let create_out = Command::new("sc")
-        .args([
-            "create",
-            SERVICE_NAME,
-            "binPath=",
-            &bin_path,
-            "start=",
-            "auto",
-            "obj=",
-            "LocalSystem",
-            "DisplayName=",
-            "TurboStream Host Service",
-        ])
-        .output()?;
-
-    if !create_out.status.success() {
-        return Err(anyhow!(
-            "Failed to create service: {} {}",
+    let mut create_ok = false;
+    let mut last_create_err = String::new();
+    for _ in 0..5 {
+        let create_out = Command::new("sc")
+            .args([
+                "create",
+                SERVICE_NAME,
+                "binPath=",
+                &bin_path,
+                "start=",
+                "auto",
+                "obj=",
+                "LocalSystem",
+                "DisplayName=",
+                "TurboStream Host Service",
+            ])
+            .output()?;
+        if create_out.status.success() {
+            create_ok = true;
+            break;
+        }
+        last_create_err = format!(
+            "{} {}",
             String::from_utf8_lossy(&create_out.stdout),
             String::from_utf8_lossy(&create_out.stderr)
-        ));
+        );
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+
+    if !create_ok {
+        return Err(anyhow!("Failed to create service: {}", last_create_err));
     }
 
     let _ = Command::new("sc")

@@ -264,28 +264,42 @@ async fn async_main(args: Args) -> Result<()> {
     check_and_configure_uac();
 
     let mut cfg = load_host_config();
-    if let Some(p) = args.port {
-        cfg.port = p;
+    if !args.worker {
+        let mut changed = false;
+        if let Some(p) = args.port {
+            cfg.port = p;
+            changed = true;
+        }
+        if let Some(b) = args.bitrate {
+            cfg.bitrate_mbps = b;
+            changed = true;
+        }
+        if let Some(f) = args.fps {
+            cfg.fps = f;
+            changed = true;
+        }
+        if let Some(ref bind) = args.bind {
+            cfg.bind_ip = bind.clone();
+            changed = true;
+        }
+        if let Some(ref a) = args.audio_device {
+            cfg.audio_device = a.clone();
+            changed = true;
+        }
+        if let Some(ref m) = args.mic_device {
+            cfg.mic_device = m.clone();
+            changed = true;
+        }
+        if args.no_mic {
+            cfg.no_mic = true;
+            changed = true;
+        }
+        if changed || !ts_protocol::host_config_path().exists() {
+            let _ = save_host_config(&cfg);
+        }
+    } else if !ts_protocol::host_config_path().exists() {
+        let _ = save_host_config(&cfg);
     }
-    if let Some(b) = args.bitrate {
-        cfg.bitrate_mbps = b;
-    }
-    if let Some(f) = args.fps {
-        cfg.fps = f;
-    }
-    if let Some(ref bind) = args.bind {
-        cfg.bind_ip = bind.clone();
-    }
-    if let Some(ref a) = args.audio_device {
-        cfg.audio_device = a.clone();
-    }
-    if let Some(ref m) = args.mic_device {
-        cfg.mic_device = m.clone();
-    }
-    if args.no_mic {
-        cfg.no_mic = true;
-    }
-    let _ = save_host_config(&cfg);
 
     let (psk, secret_created) = load_or_create_secret(args.secret.as_deref())?;
     if secret_created {

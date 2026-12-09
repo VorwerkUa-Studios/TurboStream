@@ -232,23 +232,31 @@ impl eframe::App for HostGuiApp {
                     ui.weak("Changes to Display, Audio, Mic, Bitrate, and FPS apply live without restarting.");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.draft_dirty && ui.button("Apply & Save").clicked() {
-                        self.draft_dirty = false;
-                        let cfg = self.draft_cfg.clone();
-                        if snapshot.connected_to_host {
-                            self.send_action(
-                                IpcRequest::UpdateConfig(cfg),
-                                "Settings applied live and saved.",
-                            );
-                        } else {
-                            match save_host_config(&cfg) {
-                                Ok(_) => {
-                                    self.shared.lock().unwrap().last_message =
-                                        Some((true, "Saved to host.toml".into()));
-                                }
-                                Err(e) => {
-                                    self.shared.lock().unwrap().last_message =
-                                        Some((false, format!("Save failed (run as Admin?): {}", e)));
+                    if self.draft_dirty {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Apply & Save Changes")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(39, 174, 96));
+                        if ui.add(btn).clicked() {
+                            self.draft_dirty = false;
+                            let cfg = self.draft_cfg.clone();
+                            if snapshot.connected_to_host {
+                                self.send_action(
+                                    IpcRequest::UpdateConfig(cfg),
+                                    "Settings applied live and saved.",
+                                );
+                            } else {
+                                match save_host_config(&cfg) {
+                                    Ok(_) => {
+                                        self.shared.lock().unwrap().last_message =
+                                            Some((true, "Saved to host.toml".into()));
+                                    }
+                                    Err(e) => {
+                                        self.shared.lock().unwrap().last_message =
+                                            Some((false, format!("Save failed (run as Admin?): {}", e)));
+                                    }
                                 }
                             }
                         }

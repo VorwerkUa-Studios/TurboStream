@@ -82,56 +82,50 @@ struct ClientGuiApp {
 impl ClientGuiApp {
     fn new() -> Self {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        let mut cfg = load_client_config();
+        let cfg = load_client_config();
         let caps = probe_client_capabilities();
         let audio_devs = enumerate_audio_devices();
 
-        if cfg.hosts.is_empty() {
-            cfg.hosts.push(SavedHostProfile {
-                id: "host_1".into(),
-                name: "Home PC".into(),
-                address: "".into(),
-                port: 9870,
-                client_id: None,
-                secret: String::new(),
-                preferred_codec: VideoCodec::Auto,
-                quality_preset: caps.recommended_preset,
-                fps: if caps.recommended_preset == QualityPreset::UltraLowLatency { 120 } else { 60 },
-                bitrate_mbps: if caps.recommended_preset == QualityPreset::UltraLowLatency { 30 } else { 15 },
-                windowed: false,
-            });
-            let _ = save_client_config(&cfg);
-        }
+        let default_fps = if caps.recommended_preset == QualityPreset::UltraLowLatency { 120 } else { 60 };
+        let default_bitrate = if caps.recommended_preset == QualityPreset::UltraLowLatency { 30 } else { 15 };
 
         let mut app = Self {
             rt,
-            cfg,
-            caps,
+            cfg: cfg.clone(),
+            caps: caps.clone(),
             audio_devs,
             last_audio_scan: Instant::now(),
             tab: Tab::Hosts,
             edit_id: None,
-            form_name: "New Gaming PC".into(),
+            form_name: "Home PC".into(),
             form_ip: "".into(),
             form_port: 9870,
             form_pin: String::new(),
             form_secret: String::new(),
             form_codec: VideoCodec::Auto,
-            form_preset: QualityPreset::Auto,
-            form_fps: 60,
-            form_bitrate: 15,
+            form_preset: caps.recommended_preset,
+            form_fps: default_fps,
+            form_bitrate: default_bitrate,
             form_windowed: false,
             stream_child: None,
             stream_last_err: Arc::new(Mutex::new(None)),
             live_display_idx: 0,
-            live_bitrate: 15,
-            live_fps: 60,
+            live_bitrate: default_bitrate,
+            live_fps: default_fps,
             status_msg: Arc::new(Mutex::new(None)),
             pairing_busy: Arc::new(Mutex::new(false)),
             paired_result: Arc::new(Mutex::new(None)),
         };
-        if let Some(first) = app.cfg.hosts.first().cloned() {
-            app.load_profile_into_form(&first);
+
+        // Restore last selected host (or first saved host) into the form
+        let initial_profile = cfg
+            .selected_host_id
+            .as_ref()
+            .and_then(|sid| cfg.hosts.iter().find(|h| &h.id == sid).cloned())
+            .or_else(|| cfg.hosts.first().cloned());
+
+        if let Some(p) = initial_profile {
+            app.load_profile_into_form(&p);
         }
         app
     }
@@ -389,6 +383,8 @@ impl ClientGuiApp {
                         ui.horizontal(|ui| {
                             if ui.selectable_label(selected, &p.name).clicked() {
                                 self.load_profile_into_form(p);
+                                self.cfg.selected_host_id = Some(p.id.clone());
+                                let _ = save_client_config(&self.cfg);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("X").clicked() {
@@ -418,6 +414,8 @@ impl ClientGuiApp {
                     }
                 }
                 if let Some(cid) = connect_id {
+                    self.cfg.selected_host_id = Some(cid.clone());
+                    let _ = save_client_config(&self.cfg);
                     self.launch_stream(&cid);
                 }
             });
@@ -426,18 +424,27 @@ impl ClientGuiApp {
                 ui.heading("Host Settings & Pairing");
                 ui.add_space(4.0);
 
+                let mut form_changed = false;
                 ui.horizontal(|ui| {
                     ui.label("Name:");
-                    ui.text_edit_singleline(&mut self.form_name);
+                    if ui.text_edit_singleline(&mut self.form_name).changed() {
+                        form_changed = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("IP / Hostname:");
-                    ui.text_edit_singleline(&mut self.form_ip);
+                    if ui.text_edit_singleline(&mut self.form_ip).changed() {
+                        form_changed = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Port:");
-                    ui.add(egui::DragValue::new(&mut self.form_port).range(1024..=65534));
-                    ui.checkbox(&mut self.form_windowed, "Windowed");
+                    if ui.add(egui::DragValue::new(&mut self.form_port).range(1024..=65534)).changed() {
+                        form_changed = true;
+                    }
+                    if ui.checkbox(&mut self.form_windowed, "Windowed").changed() {
+                        form_changed = true;
+                    }
                 });
 
                 ui.separator();
@@ -494,7 +501,9 @@ impl ClientGuiApp {
 
                 ui.add_space(4.0);
                 ui.label("Option B: Manual Master Secret (if not pairing by PIN):");
-                ui.add(egui::TextEdit::singleline(&mut self.form_secret).password(true).hint_text("ts_..."));
+                if ui.add(egui::TextEdit::singleline(&mut self.form_secret).password(true).hint_text("ts_...")).changed() {
+                    form_changed = true;
+                }
 
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -503,7 +512,9 @@ impl ClientGuiApp {
                         .selected_text(self.form_codec.as_str())
                         .show_ui(ui, |ui| {
                             for c in [VideoCodec::Auto, VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
-                                ui.selectable_value(&mut self.form_codec, c, c.as_str());
+                                if ui.selectable_value(&mut self.form_codec, c, c.as_str()).changed() {
+                                    form_changed = true;
+                                }
                             }
                         });
                 });
@@ -519,20 +530,30 @@ impl ClientGuiApp {
                                 QualityPreset::UltraLowLatency,
                                 QualityPreset::Custom,
                             ] {
-                                ui.selectable_value(&mut self.form_preset, p, p.as_str());
+                                if ui.selectable_value(&mut self.form_preset, p, p.as_str()).changed() {
+                                    form_changed = true;
+                                }
                             }
                         });
                 });
                 ui.horizontal(|ui| {
                     ui.label("FPS:");
                     for f in [30u32, 60, 90, 120, 144] {
-                        ui.selectable_value(&mut self.form_fps, f, format!("{}", f));
+                        if ui.selectable_value(&mut self.form_fps, f, format!("{}", f)).changed() {
+                            form_changed = true;
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Bitrate (Mbps):");
-                    ui.add(egui::Slider::new(&mut self.form_bitrate, 2..=120));
+                    if ui.add(egui::Slider::new(&mut self.form_bitrate, 2..=120)).changed() {
+                        form_changed = true;
+                    }
                 });
+
+                if form_changed && self.edit_id.is_some() && !self.form_ip.trim().is_empty() {
+                    let _ = self.save_current_form();
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -550,6 +571,7 @@ impl ClientGuiApp {
             });
         });
 
+        // Persist live bitrate/FPS changes to the active host profile
         if is_streaming {
             ui.add_space(8.0);
             ui.group(|ui| {
@@ -558,6 +580,13 @@ impl ClientGuiApp {
                     ui.label("Bitrate (Mbps):");
                     if ui.add(egui::Slider::new(&mut self.live_bitrate, 2..=120)).changed() {
                         self.send_live_ipc(ClientLiveIpc::SetHostBitrate(self.live_bitrate));
+                        if let Some(ref eid) = self.edit_id {
+                            if let Some(slot) = self.cfg.hosts.iter_mut().find(|h| &h.id == eid) {
+                                slot.bitrate_mbps = self.live_bitrate;
+                                self.form_bitrate = self.live_bitrate;
+                                let _ = save_client_config(&self.cfg);
+                            }
+                        }
                     }
                     ui.label("Monitor #:");
                     if ui.add(egui::DragValue::new(&mut self.live_display_idx).range(0..=8)).changed() {
@@ -565,6 +594,13 @@ impl ClientGuiApp {
                     }
                     if ui.button("Apply FPS").clicked() {
                         self.send_live_ipc(ClientLiveIpc::SetHostFps(self.live_fps));
+                        if let Some(ref eid) = self.edit_id {
+                            if let Some(slot) = self.cfg.hosts.iter_mut().find(|h| &h.id == eid) {
+                                slot.fps = self.live_fps;
+                                self.form_fps = self.live_fps;
+                                let _ = save_client_config(&self.cfg);
+                            }
+                        }
                     }
                 });
             });
