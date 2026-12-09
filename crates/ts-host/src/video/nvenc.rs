@@ -39,13 +39,30 @@ pub fn probe_nvenc_codecs() -> Vec<VideoCodec> {
     out
 }
 
+struct CudaDevicePtrGuard(u64);
+
+impl Drop for CudaDevicePtrGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = cudarc::driver::sys::cuMemFree_v2(self.0);
+            }
+        }
+    }
+}
+
 pub struct NvencEncoder {
-    _cuda_ctx: Arc<CudaContext>,
-    session: Box<nvidia_video_codec_sdk::Session>,
-    input_device_ptr: u64,
-    input_pitch: usize,
+    // Field declaration order defines Rust drop order:
+    // 1. Unregister NVENC resource and bitstream while session is alive
+    // 2. Destroy NVENC session while CUDA memory and context are alive
+    // 3. Free CUDA pitch memory while CUDA context is alive
+    // 4. Drop CUDA context last
     input_resource: nvidia_video_codec_sdk::RegisteredResource<'static, ()>,
     output_bitstream: nvidia_video_codec_sdk::Bitstream<'static>,
+    session: Box<nvidia_video_codec_sdk::Session>,
+    input_device_ptr: CudaDevicePtrGuard,
+    _cuda_ctx: Arc<CudaContext>,
+    input_pitch: usize,
     width: u32,
     height: u32,
     frame_index: u64,
@@ -197,12 +214,12 @@ impl NvencEncoder {
         );
 
         Ok(Self {
-            _cuda_ctx: cuda_ctx,
-            session,
-            input_device_ptr: device_ptr,
-            input_pitch: aligned_pitch,
             input_resource,
             output_bitstream,
+            session,
+            input_device_ptr: CudaDevicePtrGuard(device_ptr),
+            _cuda_ctx: cuda_ctx,
+            input_pitch: aligned_pitch,
             width,
             height,
             frame_index: 0,
@@ -241,7 +258,7 @@ impl VideoEncoder for NvencEncoder {
             dstY: 0,
             dstMemoryType: sys::CUmemorytype_enum::CU_MEMORYTYPE_DEVICE,
             dstHost: std::ptr::null_mut(),
-            dstDevice: self.input_device_ptr,
+            dstDevice: self.input_device_ptr.0,
             dstArray: std::ptr::null_mut(),
             dstPitch: self.input_pitch,
 
@@ -303,10 +320,3 @@ impl VideoEncoder for NvencEncoder {
     }
 }
 
-impl Drop for NvencEncoder {
-    fn drop(&mut self) {
-        unsafe {
-            cudarc::driver::sys::cuMemFree_v2(self.input_device_ptr);
-        }
-    }
-}

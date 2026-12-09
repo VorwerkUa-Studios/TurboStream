@@ -470,13 +470,27 @@ pub fn install_system_service(_port: u16, _bitrate: u32, _fps: u32, _bind: &str)
         ])
         .output();
 
-    let start_out = Command::new("sc").args(["start", SERVICE_NAME]).output()?;
-    if !start_out.status.success() {
-        tracing::warn!(
-            "Service created, start returned: {} {}",
+    let mut started = false;
+    let mut last_start_err = String::new();
+    for _ in 0..5 {
+        let start_out = Command::new("sc").args(["start", SERVICE_NAME]).output()?;
+        if start_out.status.success() {
+            started = true;
+            break;
+        }
+        last_start_err = format!(
+            "{} {}",
             String::from_utf8_lossy(&start_out.stdout),
             String::from_utf8_lossy(&start_out.stderr)
         );
+        if last_start_err.contains("already been started") {
+            started = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    if !started {
+        tracing::warn!("Service created, start returned: {}", last_start_err);
     }
 
     Ok(target_exe)

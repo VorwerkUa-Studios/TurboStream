@@ -254,8 +254,21 @@ impl eframe::App for HostGuiApp {
                                             Some((true, "Saved to host.toml".into()));
                                     }
                                     Err(e) => {
+                                        let tmp = std::env::temp_dir().join("turbostream_pending_host.toml");
+                                        if let Ok(toml_str) = toml::to_string_pretty(&cfg) {
+                                            if std::fs::write(&tmp, toml_str).is_ok() {
+                                                self.run_elevated_action(
+                                                    vec![
+                                                        "--apply-config".into(),
+                                                        tmp.to_string_lossy().to_string(),
+                                                    ],
+                                                    "Saved to host.toml with Administrator privileges.",
+                                                );
+                                                return;
+                                            }
+                                        }
                                         self.shared.lock().unwrap().last_message =
-                                            Some((false, format!("Save failed (run as Admin?): {}", e)));
+                                            Some((false, format!("Save failed: {}", e)));
                                     }
                                 }
                             }

@@ -73,6 +73,9 @@ struct Args {
     /// Internal: Run as Session-1 SYSTEM worker spawned by service
     #[arg(long, hide = true)]
     worker: bool,
+    /// Internal: Apply a TOML host config file as Administrator when service is offline
+    #[arg(long, hide = true)]
+    apply_config: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -116,6 +119,16 @@ fn main() -> Result<()> {
 
     if args.uninstall_autostart {
         return uninstall_autostart();
+    }
+
+    if let Some(ref cfg_path) = args.apply_config {
+        let raw = std::fs::read_to_string(cfg_path)?;
+        let mut parsed: HostConfig = toml::from_str(&raw)?;
+        let existing = load_host_config();
+        parsed.paired_clients = existing.paired_clients;
+        save_host_config(&parsed)?;
+        let _ = std::fs::remove_file(cfg_path);
+        return Ok(());
     }
 
     if !args.worker && !args.headless {
