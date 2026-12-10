@@ -21,7 +21,7 @@ use clap::Parser;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Notify};
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -371,7 +371,7 @@ async fn async_main(args: Args) -> Result<()> {
 
     let listener = TcpListener::bind((cfg.bind_ip.as_str(), cfg.port)).await?;
     let udp_port = cfg.port + 1;
-    let socket = Arc::new(UdpSocket::bind((cfg.bind_ip.as_str(), udp_port)).await?);
+    let socket = Arc::new(ts_protocol::bind_tuned_udp_socket(cfg.bind_ip.as_str(), udp_port)?);
     info!(
         "Listening on TCP {}:{} and UDP {}:{}",
         cfg.bind_ip, cfg.port, cfg.bind_ip, udp_port

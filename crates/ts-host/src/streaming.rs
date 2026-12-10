@@ -338,7 +338,7 @@ pub async fn video_send_loop_with_cipher(
                 tracing::warn!("UDP send error: {}", e);
             }
 
-            if num_packets > 6 && (i + 1) % 3 == 0 {
+            if num_packets > 12 && (i + 1) % 4 == 0 {
                 tokio::task::yield_now().await;
             }
         }
@@ -431,6 +431,7 @@ pub async fn recv_loop(
 ) -> Result<()> {
     let mut buf = [0u8; 4096];
     let input_worker_tx = input::spawn_input_worker();
+    let mut last_client_idr = Instant::now() - Duration::from_secs(5);
 
     let input_channel_clip = input_channel.clone();
     let _clip_handle = tokio::spawn(async move {
@@ -510,7 +511,10 @@ pub async fn recv_loop(
                         let _ = mic_tx.try_send(payload);
                     }
                     ChannelId::Video => {
-                        if header.flags.contains(PacketFlags::IDR_REQUEST) {
+                        if header.flags.contains(PacketFlags::IDR_REQUEST)
+                            && last_client_idr.elapsed() >= Duration::from_millis(300)
+                        {
+                            last_client_idr = Instant::now();
                             tracing::info!("Client requested IDR frame");
                             controller.force_keyframe();
                         }

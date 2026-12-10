@@ -138,12 +138,15 @@ fn map_sdl_scancode_to_win(scancode: sdl2::keyboard::Scancode) -> Option<(u16, u
 struct Args {
     #[arg(short = 'H', long)]
     host: Option<String>,
-    #[arg(short, long, default_value_t = 9870)]
-    port: u16,
-    #[arg(short, long, default_value_t = 15)]
-    bitrate: u32,
-    #[arg(short, long, default_value_t = 60)]
-    fps: u32,
+    #[arg(short, long)]
+    port: Option<u16>,
+    #[arg(short, long)]
+    bitrate: Option<u32>,
+    #[arg(short, long)]
+    fps: Option<u32>,
+    /// Preferred video codec override (auto, h264, hevc, av1)
+    #[arg(long)]
+    codec: Option<String>,
     #[arg(long, default_value_t = false)]
     no_vaapi: bool,
     #[arg(long, default_value_t = false)]
@@ -304,7 +307,9 @@ async fn recv_loop(
                         nack_header.encode(&mut nack_pkt).unwrap();
                         nack_pkt[PacketHeader::SIZE..].copy_from_slice(&missing_seq.to_be_bytes());
                         if let Ok(sealed) = cipher.seal_packet(&nack_pkt) {
-                            let _ = socket.send_to(&sealed, host_addr).await;
+                            if socket.send_to(&sealed, host_addr).await.is_ok() {
+                                telemetry.nacks_sent.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -340,10 +345,10 @@ async fn recv_loop(
                 }
 
                 // If reassembler is waiting for a keyframe, request IDR from host
-                // Rate limit to once per 150ms to prevent IDR request storms!
+                // Rate limit to once per 350ms to prevent IDR request storms over Tailscale!
                 if reassembler.is_waiting_for_keyframe() {
                     let now = std::time::Instant::now();
-                    if now.duration_since(last_idr_request) >= std::time::Duration::from_millis(150) {
+                    if now.duration_since(last_idr_request) >= std::time::Duration::from_millis(350) {
                         last_idr_request = now;
                         tracing::warn!("Requesting IDR from host (waiting for keyframe)");
                         let idr_header = PacketHeader {
@@ -518,9 +523,29 @@ async fn run_stream(args: Args) -> Result<()> {
     info!("=== TurboStream Client v0.3 (Multi-Codec, AEAD, Hot-Swap) ===");
 
     let client_cfg = load_client_config();
-    let profile = args.profile_id.as_ref().and_then(|pid| {
-        client_cfg.hosts.iter().find(|h| &h.id == pid).cloned()
-    });
+    let profile = args
+        .profile_id
+        .as_ref()
+        .and_then(|pid| client_cfg.hosts.iter().find(|h| &h.id == pid).cloned())
+        .or_else(|| {
+            args.host.as_ref().and_then(|h_ip| {
+                client_cfg
+                    .hosts
+                    .iter()
+                    .find(|p| p.address.eq_ignore_ascii_case(h_ip.trim()))
+                    .cloned()
+            })
+        })
+        .or_else(|| {
+            if args.host.is_none() {
+                client_cfg
+                    .selected_host_id
+                    .as_ref()
+                    .and_then(|sid| client_cfg.hosts.iter().find(|h| &h.id == sid).cloned())
+            } else {
+                None
+            }
+        });
 
     let target_host = args
         .host
@@ -528,24 +553,31 @@ async fn run_stream(args: Args) -> Result<()> {
         .or_else(|| profile.as_ref().map(|p| p.address.clone()))
         .ok_or_else(|| anyhow::anyhow!("No host specified (pass -H <IP> or use GUI)"))?;
 
-    let target_port = if args.host.is_some() {
-        args.port
-    } else {
-        profile.as_ref().map(|p| p.port).unwrap_or(args.port)
-    };
-    let fps = profile.as_ref().map(|p| p.fps).unwrap_or(args.fps);
-    let bitrate = profile.as_ref().map(|p| p.bitrate_mbps).unwrap_or(args.bitrate);
+    let target_port = args
+        .port
+        .or_else(|| profile.as_ref().map(|p| p.port))
+        .unwrap_or(9870);
+    let fps = args
+        .fps
+        .or_else(|| profile.as_ref().map(|p| p.fps))
+        .unwrap_or(60);
+    let bitrate = args
+        .bitrate
+        .or_else(|| profile.as_ref().map(|p| p.bitrate_mbps))
+        .unwrap_or(15);
     let windowed = args.windowed || profile.as_ref().map(|p| p.windowed).unwrap_or(false);
     let client_id = profile.as_ref().and_then(|p| p.client_id.clone());
 
-    let psk = if let Some(ref p) = profile {
+    let psk = if let Some(ref sec) = args.secret {
+        sec.trim().as_bytes().to_vec()
+    } else if let Some(ref p) = profile {
         if !p.secret.trim().is_empty() {
             p.secret.trim().as_bytes().to_vec()
         } else {
-            load_client_secret(args.secret.as_deref())?
+            load_client_secret(None)?
         }
     } else {
-        load_client_secret(args.secret.as_deref())?
+        load_client_secret(None)?
     };
 
     let caps = probe_client_capabilities();
@@ -554,19 +586,25 @@ async fn run_stream(args: Args) -> Result<()> {
         caps.decoder_backend, caps.hardware_tier, caps.supported_codecs
     );
 
-    let preferred_codec = profile
-        .as_ref()
-        .map(|p| p.preferred_codec)
+    let cli_codec = args.codec.as_deref().and_then(|s| match s.to_ascii_lowercase().as_str() {
+        "auto" => Some(VideoCodec::Auto),
+        "av1" => Some(VideoCodec::Av1),
+        "hevc" | "h265" | "h.265" => Some(VideoCodec::Hevc),
+        "h264" | "h.264" | "avc" => Some(VideoCodec::H264),
+        _ => None,
+    });
+    let preferred_codec = cli_codec
+        .or_else(|| profile.as_ref().map(|p| p.preferred_codec))
         .unwrap_or(VideoCodec::Auto);
     let quality_preset = profile
         .as_ref()
         .map(|p| p.quality_preset)
         .unwrap_or(caps.recommended_preset);
 
-    // 1. Bind UDP socket first (prefer 9871, fallback to any free ephemeral port)
-    let socket = match UdpSocket::bind(("0.0.0.0", 9871)).await {
+    // 1. Bind UDP socket first with 4MB buffers (prefer 9871, fallback to any free ephemeral port)
+    let socket = match ts_protocol::bind_tuned_udp_socket("0.0.0.0", 9871) {
         Ok(s) => Arc::new(s),
-        Err(_) => Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?),
+        Err(_) => Arc::new(ts_protocol::bind_tuned_udp_socket("0.0.0.0", 0)?),
     };
     let udp_port: u16 = socket.local_addr()?.port();
     info!("Client UDP socket bound to port {}", udp_port);

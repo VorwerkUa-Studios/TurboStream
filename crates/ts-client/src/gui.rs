@@ -438,6 +438,11 @@ impl ClientGuiApp {
                     }
                 }
                 if let Some(cid) = connect_id {
+                    if self.edit_id.as_deref() == Some(cid.as_str()) && !self.form_ip.trim().is_empty() {
+                        let _ = self.save_current_form();
+                    } else if let Some(prof) = self.cfg.hosts.iter().find(|h| h.id == cid).cloned() {
+                        self.load_profile_into_form(&prof);
+                    }
                     self.cfg.selected_host_id = Some(cid.clone());
                     let _ = save_client_config(&self.cfg);
                     self.launch_stream(&cid);
@@ -537,6 +542,9 @@ impl ClientGuiApp {
                         .show_ui(ui, |ui| {
                             for c in [VideoCodec::Auto, VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
                                 if ui.selectable_value(&mut self.form_codec, c, c.as_str()).changed() {
+                                    if self.form_preset != QualityPreset::Auto {
+                                        self.form_preset = QualityPreset::Custom;
+                                    }
                                     form_changed = true;
                                 }
                             }
@@ -555,6 +563,28 @@ impl ClientGuiApp {
                                 QualityPreset::Custom,
                             ] {
                                 if ui.selectable_value(&mut self.form_preset, p, p.as_str()).changed() {
+                                    match p {
+                                        QualityPreset::LegacyLowSpec => {
+                                            self.form_codec = VideoCodec::H264;
+                                            self.form_fps = 60;
+                                            self.form_bitrate = 12;
+                                        }
+                                        QualityPreset::Balanced => {
+                                            self.form_codec = if self.caps.supported_codecs.contains(&VideoCodec::Hevc) {
+                                                VideoCodec::Hevc
+                                            } else {
+                                                VideoCodec::H264
+                                            };
+                                            self.form_fps = 60;
+                                            self.form_bitrate = 20;
+                                        }
+                                        QualityPreset::UltraLowLatency => {
+                                            self.form_codec = self.caps.supported_codecs.first().copied().unwrap_or(VideoCodec::H264);
+                                            self.form_fps = 120;
+                                            self.form_bitrate = 35;
+                                        }
+                                        _ => {}
+                                    }
                                     form_changed = true;
                                 }
                             }
@@ -564,6 +594,9 @@ impl ClientGuiApp {
                     ui.label("FPS:");
                     for f in [30u32, 60, 90, 120, 144] {
                         if ui.selectable_value(&mut self.form_fps, f, format!("{}", f)).changed() {
+                            if self.form_preset != QualityPreset::Auto {
+                                self.form_preset = QualityPreset::Custom;
+                            }
                             form_changed = true;
                         }
                     }
@@ -571,6 +604,9 @@ impl ClientGuiApp {
                 ui.horizontal(|ui| {
                     ui.label("Bitrate (Mbps):");
                     if ui.add(egui::Slider::new(&mut self.form_bitrate, 2..=120)).changed() {
+                        if self.form_preset != QualityPreset::Auto {
+                            self.form_preset = QualityPreset::Custom;
+                        }
                         form_changed = true;
                     }
                 });

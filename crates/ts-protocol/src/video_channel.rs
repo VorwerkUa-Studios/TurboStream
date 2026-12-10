@@ -132,10 +132,9 @@ impl VideoReassembler {
                 break;
             }
 
-            // At 60fps, 10 frames gap = ~166ms. This gives NACK ample time to recover missing packets.
-            // If still incomplete after 10 newer frames, the reference frame is lost.
-            // Halt stream on clean freeze and request a fresh IDR keyframe to restore video!
-            if self.highest_frame_id >= next_id + 10 {
+            // Give NACK recovery (25ms retries + RTT) enough room (~24 frames = ~400ms @ 60fps)
+            // before dropping the stream buffer and forcing a heavy IDR keyframe storm.
+            if self.highest_frame_id >= next_id + 24 {
                 self.frames.clear();
                 self.waiting_for_keyframe = true;
                 break;

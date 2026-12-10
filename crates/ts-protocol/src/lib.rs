@@ -23,3 +23,22 @@ pub use session::{
     HandshakeChallenge, HandshakeMode, HandshakeRequest, HandshakeResponse, HostAuthProvider,
     HostHandshakeOutcome, StreamNegotiation, HANDSHAKE_MAGIC, PROTOCOL_VERSION,
 };
+
+/// Create and bind a non-blocking UDP socket with enlarged 4 MB kernel send/receive buffers
+/// so IDR keyframe bursts never overflow the OS socket queue under Tailscale/Wi-Fi jitter.
+pub fn bind_tuned_udp_socket(bind_ip: &str, port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
+    let addr: std::net::SocketAddr = format!("{}:{}", bind_ip, port).parse()?;
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(tokio::net::UdpSocket::from_std(std_sock)?)
+}

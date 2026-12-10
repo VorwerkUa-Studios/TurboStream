@@ -111,9 +111,10 @@ impl NvencEncoder {
 
         let encode_config = &mut preset_config.presetCfg;
         let bitrate_bps = bitrate_mbps.max(1) * 1_000_000;
+        let vbv_per_frame = (bitrate_bps / fps.max(1)) * 3;
         encode_config.rcParams.averageBitRate = bitrate_bps;
-        encode_config.rcParams.maxBitRate = bitrate_bps + bitrate_bps / 2;
-        encode_config.rcParams.vbvBufferSize = bitrate_bps / 2;
+        encode_config.rcParams.maxBitRate = bitrate_bps + bitrate_bps / 4;
+        encode_config.rcParams.vbvBufferSize = vbv_per_frame.max(bitrate_bps / 15);
         encode_config.rcParams.vbvInitialDelay = encode_config.rcParams.vbvBufferSize;
         encode_config.gopLength = u32::MAX;
         encode_config.frameIntervalP = 1;
