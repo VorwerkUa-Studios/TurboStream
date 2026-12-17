@@ -39,6 +39,8 @@ jobs:
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
+            libavfilter-dev \
+            libswresample-dev \
             libswscale-dev \
             libclang-dev \
             libx11-dev \
