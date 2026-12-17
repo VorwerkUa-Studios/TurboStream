@@ -6,7 +6,6 @@ OutFile "..\..\dist\TurboStream-Setup.exe"
 InstallDir "$PROGRAMFILES64\TurboStream"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-SetRegView 64
 Unicode true
 
 !define MUI_ABORTWARNING
@@ -17,6 +16,7 @@ Unicode true
 !insertmacro MUI_LANGUAGE "English"
 
 Section "TurboStream"
+    SetRegView 64
     SetShellVarContext all
     SetOutPath "$INSTDIR"
     File /oname=ts-host.exe "..\..\target\release\ts-host.exe"
@@ -58,6 +58,7 @@ Section "TurboStream"
 SectionEnd
 
 Section "Uninstall"
+    SetRegView 64
     SetShellVarContext all
 
     ExecWait '"$INSTDIR\ts-host.exe" --uninstall-autostart' $0
