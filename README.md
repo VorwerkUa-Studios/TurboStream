@@ -22,15 +22,21 @@ Low-latency, end-to-end encrypted remote desktop and game streaming written in R
 ## Installation
 
 ### Windows (Host & Client)
-Run `Install_TurboStream.bat` as Administrator (or build from source with `cargo build --release --workspace`).
-It installs into `C:\Program Files\TurboStream\`, registers the `TurboStreamHost` Windows `SYSTEM` service, adds Firewall rules (`TCP 9870`, `UDP 9871`), and creates Start Menu shortcuts.
+Download `TurboStream-Setup.exe` from the latest GitHub Release and run it as Administrator.
+The installer installs both Host and Client into `C:\Program Files\TurboStream\`, registers the
+`TurboStreamHost` Windows `SYSTEM` service, adds Firewall rules (`TCP 9870`, `UDP 9871`),
+and creates Desktop and Start Menu shortcuts.
 
-### Linux (Client — Void, Arch, Debian/Ubuntu, Fedora)
+### Linux (Client — Arch, Debian/Ubuntu, Fedora, Void)
 ```bash
-chmod +x install-linux.sh
-./install-linux.sh
+tar -xzf TurboStream-Linux.tar.gz
+cd turbostream-linux
+./install.sh
 ```
-This installs dependencies (`SDL2`, `FFmpeg`, `ALSA`), builds `ts-client`, installs `~/.local/bin/turbostream-client`, and adds a desktop entry.
+The installer detects the package manager, installs runtime dependencies (`SDL2`, `FFmpeg`,
+`ALSA`, VA-API and X11 libraries), installs `/usr/local/bin/turbostream-client`, and adds a
+desktop entry. Run `./install.sh --no-deps` to skip dependency installation or
+`./install.sh --uninstall` to remove the Client.
 
 ## Quick Pairing
 1. Open **TurboStream Host** on Windows → **Security & Pairing** → **Generate 6-Digit Pairing PIN**.
