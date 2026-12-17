@@ -1,0 +1,164 @@
+name: Build installers
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux installer
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libsdl2-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libclang-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libva-dev
+
+      - name: Build TurboStream Client
+        run: cargo build --release -p ts-client
+
+      - name: Create Linux installer archive
+        run: |
+          mkdir -p dist/turbostream-linux
+          cp target/release/ts-client dist/turbostream-linux/turbostream-client
+          cp packaging/linux/install.sh dist/turbostream-linux/install.sh
+          chmod +x dist/turbostream-linux/turbostream-client
+          chmod +x dist/turbostream-linux/install.sh
+          tar -czf dist/TurboStream-Linux.tar.gz -C dist turbostream-linux
+
+      - name: Upload Linux installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboStream-Linux
+          path: dist/TurboStream-Linux.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: "12.8.1"
+          method: network
+
+      - name: Create NVIDIA SDK import libraries
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $PWD "sdk"
+          $libDir = Join-Path $sdk "lib\x64"
+          New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+
+          @"
+          LIBRARY nvEncodeAPI64.dll
+          EXPORTS
+              NvEncodeAPIGetMaxSupportedVersion
+              NvEncodeAPICreateInstance
+          "@ | Set-Content -Encoding ascii (Join-Path $libDir "nvEncodeAPI.def")
+
+          @"
+          LIBRARY nvcuvid.dll
+          EXPORTS
+              cuvidDummy
+          "@ | Set-Content -Encoding ascii (Join-Path $libDir "nvcuvid.def")
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $libExe = & $vswhere -latest -find "VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" |
+            Select-Object -First 1
+          if (-not $libExe) {
+            throw "Microsoft lib.exe was not found"
+          }
+
+          & $libExe /nologo /machine:X64 /def:"$libDir\nvEncodeAPI.def" /out:"$libDir\nvEncodeAPI.lib"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create nvEncodeAPI.lib" }
+
+          & $libExe /nologo /machine:X64 /def:"$libDir\nvcuvid.def" /out:"$libDir\nvcuvid.lib"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create nvcuvid.lib" }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "NVIDIA_VIDEO_CODEC_SDK_PATH=$sdk"
+
+      - name: Build TurboStream
+        run: cargo build --release --workspace
+
+      - name: Install NSIS
+        run: choco install nsis --no-progress --yes
+
+      - name: Create Windows installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /V4 packaging\windows\TurboStream.nsi
+          if ($LASTEXITCODE -ne 0) { throw "NSIS failed" }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboStream-Windows
+          path: dist/TurboStream-Setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - linux
+      - windows
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: TurboStream-*
+          path: release
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
