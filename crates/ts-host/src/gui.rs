@@ -4,12 +4,14 @@ use crate::ipc::{
 };
 use crate::service::{is_elevated, SERVICE_NAME};
 use crate::video::capture::list_displays;
+use crate::video::virtual_display::is_sudovda_available;
 use eframe::egui;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ts_protocol::{
-    load_host_config, save_host_config, HostConfig, QualityPreset, VideoCodec,
+    load_host_config, save_host_config, HostConfig, QualityPreset, VideoCodec, MAX_BITRATE_MBPS,
+    MAX_FPS, MIN_BITRATE_MBPS, MIN_FPS, STANDARD_FPS_OPTIONS,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -25,6 +27,7 @@ struct AsyncUiState {
     status: Option<HostRuntimeStatus>,
     service_installed: bool,
     service_running: bool,
+    sudovda_available: bool,
     local_ips: Vec<(String, String)>,
     fallback_secret: Option<String>,
     last_message: Option<(bool, String)>,
@@ -83,13 +86,16 @@ impl HostGuiApp {
         let shared = self.shared.clone();
         self.rt.spawn(async move {
             let (svc_installed, svc_running) = query_windows_service_state();
+            let sudovda_ok = is_sudovda_available();
             let ipc_res = send_ipc_request(IpcRequest::GetStatus).await;
             let mut st = shared.lock().unwrap();
             st.service_installed = svc_installed;
             st.service_running = svc_running;
+            st.sudovda_available = sudovda_ok;
             match ipc_res {
                 Ok(IpcResponse::Status(s)) => {
                     st.connected_to_host = true;
+                    st.sudovda_available = s.sudovda_available;
                     st.status = Some(s);
                 }
                 _ => {
@@ -309,23 +315,21 @@ impl HostGuiApp {
             } else {
                 ui.label("Host streamer is currently stopped or unreachable via IPC.");
             }
+            if snap.sudovda_available {
+                ui.colored_label(
+                    egui::Color32::from_rgb(46, 204, 113),
+                    "Virtual Display (SudoVDA): Installed — dynamic client resolution matching enabled.",
+                );
+            } else {
+                ui.weak("Virtual Display (SudoVDA): Not installed (optional). Host uses native monitor or fallback mode.");
+            }
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if !snap.service_installed {
                     if ui.button("Install & Start SYSTEM Service").clicked() {
                         self.run_elevated_action(
-                            vec![
-                                "--install-autostart".into(),
-                                "--port".into(),
-                                self.draft_cfg.port.to_string(),
-                                "--bitrate".into(),
-                                self.draft_cfg.bitrate_mbps.to_string(),
-                                "--fps".into(),
-                                self.draft_cfg.fps.to_string(),
-                                "--bind".into(),
-                                self.draft_cfg.bind_ip.clone(),
-                            ],
+                            vec!["--install-autostart".into()],
                             "TurboStreamHost SYSTEM service installed and started!",
                         );
                     }
@@ -344,17 +348,7 @@ impl HostGuiApp {
                     }
                     if ui.button("Reinstall / Update Service Binary").clicked() {
                         self.run_elevated_action(
-                            vec![
-                                "--install-autostart".into(),
-                                "--port".into(),
-                                self.draft_cfg.port.to_string(),
-                                "--bitrate".into(),
-                                self.draft_cfg.bitrate_mbps.to_string(),
-                                "--fps".into(),
-                                self.draft_cfg.fps.to_string(),
-                                "--bind".into(),
-                                self.draft_cfg.bind_ip.clone(),
-                            ],
+                            vec!["--install-autostart".into()],
                             "Service updated and restarted!",
                         );
                     }
@@ -379,9 +373,15 @@ impl HostGuiApp {
             if let Some(ref st) = snap.status {
                 if let Some(ref cli) = st.active_client {
                     ui.label(format!("Client: {} ({})", cli.label, cli.ip));
+                    let vdisp_tag = if cli.using_virtual_display {
+                        " [Virtual Display]"
+                    } else {
+                        ""
+                    };
                     ui.label(format!(
-                        "Stream: {} | {} | Target {} fps (Actual {} fps) | {} Mbps",
+                        "Stream: {}{} | {} | Target {} fps (Actual {} fps) | {} Mbps",
                         cli.resolution,
+                        vdisp_tag,
                         cli.codec.as_str(),
                         cli.fps,
                         cli.actual_fps,
@@ -463,9 +463,9 @@ impl HostGuiApp {
             .unwrap_or_else(|| enumerate_host_audio_devices().outputs);
 
         ui.group(|ui| {
-            ui.heading("Video & Codecs (Hot-Swap)");
+            ui.heading("Display & Resolution Matching");
             ui.horizontal(|ui| {
-                ui.label("Monitor:");
+                ui.label("Fallback Monitor:");
                 let cur_disp = displays
                     .iter()
                     .find(|d| d.index == self.draft_cfg.display_index)
@@ -481,20 +481,32 @@ impl HostGuiApp {
                         }
                     });
             });
+            if ui
+                .checkbox(
+                    &mut self.draft_cfg.use_virtual_display,
+                    "Use SudoVDA virtual monitor to match connecting client resolution (recommended)",
+                )
+                .changed()
+            {
+                self.draft_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.draft_cfg.allow_physical_res_change,
+                    "Fallback: temporarily change physical monitor resolution to match client",
+                )
+                .changed()
+            {
+                self.draft_dirty = true;
+            }
+        });
 
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Default Video Preset & Host Caps");
+            ui.weak("Client profile settings take priority; Host defaults are used when Client is set to Auto.");
             ui.horizontal(|ui| {
-                ui.label("Codec:");
-                egui::ComboBox::from_id_salt("host_codec_combo")
-                    .selected_text(self.draft_cfg.preferred_codec.as_str())
-                    .show_ui(ui, |ui| {
-                        for c in [VideoCodec::Auto, VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
-                            if ui.selectable_value(&mut self.draft_cfg.preferred_codec, c, c.as_str()).changed() {
-                                self.draft_dirty = true;
-                            }
-                        }
-                    });
-
-                ui.label("Preset:");
+                ui.label("Default Preset:");
                 egui::ComboBox::from_id_salt("host_preset_combo")
                     .selected_text(self.draft_cfg.quality_preset.as_str())
                     .show_ui(ui, |ui| {
@@ -506,24 +518,64 @@ impl HostGuiApp {
                             QualityPreset::Custom,
                         ] {
                             if ui.selectable_value(&mut self.draft_cfg.quality_preset, p, p.as_str()).changed() {
+                                if let Some(spec) = p.spec() {
+                                    self.draft_cfg.preferred_codec = spec.preferred_codec;
+                                    self.draft_cfg.fps = spec.fps;
+                                    self.draft_cfg.bitrate_mbps = spec.bitrate_mbps_1080p60;
+                                } else if p == QualityPreset::Auto {
+                                    self.draft_cfg.preferred_codec = VideoCodec::Auto;
+                                }
                                 self.draft_dirty = true;
                             }
                         }
                     });
             });
 
+            let manual_enabled = self.draft_cfg.quality_preset == QualityPreset::Custom;
+            ui.add_enabled_ui(manual_enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Codec:");
+                    egui::ComboBox::from_id_salt("host_codec_combo")
+                        .selected_text(self.draft_cfg.preferred_codec.as_str())
+                        .show_ui(ui, |ui| {
+                            for c in [VideoCodec::Auto, VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+                                if ui.selectable_value(&mut self.draft_cfg.preferred_codec, c, c.as_str()).changed() {
+                                    self.draft_dirty = true;
+                                }
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Default Bitrate (Mbps):");
+                    if ui.add(egui::Slider::new(&mut self.draft_cfg.bitrate_mbps, MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS)).changed() {
+                        self.draft_dirty = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Default FPS:");
+                    for f in STANDARD_FPS_OPTIONS {
+                        if ui.selectable_value(&mut self.draft_cfg.fps, f, format!("{} fps", f)).changed() {
+                            self.draft_dirty = true;
+                        }
+                    }
+                });
+            });
+            if !manual_enabled {
+                ui.weak("Switch Default Preset to Custom (Manual) to override codec/FPS/bitrate manually.");
+            }
+
+            ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Bitrate (Mbps):");
-                if ui.add(egui::Slider::new(&mut self.draft_cfg.bitrate_mbps, 2..=150)).changed() {
+                ui.label("Host Max Bitrate (Mbps):");
+                if ui.add(egui::Slider::new(&mut self.draft_cfg.max_bitrate_mbps, MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS)).changed() {
                     self.draft_dirty = true;
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Target FPS:");
-                for f in [30u32, 60, 90, 120, 144] {
-                    if ui.selectable_value(&mut self.draft_cfg.fps, f, format!("{} fps", f)).changed() {
-                        self.draft_dirty = true;
-                    }
+                ui.label("Host Max FPS:");
+                if ui.add(egui::Slider::new(&mut self.draft_cfg.max_fps, MIN_FPS..=MAX_FPS)).changed() {
+                    self.draft_dirty = true;
                 }
             });
         });
@@ -617,6 +669,21 @@ impl HostGuiApp {
                     });
                 }
             }
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Windows UAC Compatibility");
+            if ui
+                .checkbox(
+                    &mut self.draft_cfg.disable_uac_secure_desktop,
+                    "Disable UAC Secure Desktop dimming (PromptOnSecureDesktop=0) on host restart",
+                )
+                .changed()
+            {
+                self.draft_dirty = true;
+            }
+            ui.weak("Off by default for security. Only enable if UAC prompts do not show when running without the SYSTEM service.");
         });
 
         ui.add_space(8.0);

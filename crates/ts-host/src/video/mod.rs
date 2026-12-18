@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod mft_encoder;
 pub mod nvenc;
+pub mod virtual_display;
 
 use anyhow::Result;
 use ts_protocol::{QualityPreset, VideoCodec};
@@ -12,6 +13,11 @@ pub struct EncodedFrame {
 
 pub trait VideoEncoder: Send {
     fn encode_frame_bgra(&mut self, bgra_data: &[u8], force_idr: bool) -> Result<EncodedFrame>;
+    /// Live-update bitrate and/or FPS without destroying the encoder session.
+    /// Returns `true` if reconfigured in place, `false` if caller should recreate the encoder.
+    fn try_reconfigure(&mut self, _fps: u32, _bitrate_mbps: u32) -> bool {
+        false
+    }
     fn codec(&self) -> VideoCodec;
     fn backend_name(&self) -> &'static str;
 }

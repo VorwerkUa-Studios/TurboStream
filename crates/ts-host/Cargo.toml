@@ -27,6 +27,7 @@ toml.workspace = true
 version = "0.62.2"
 features = [
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",

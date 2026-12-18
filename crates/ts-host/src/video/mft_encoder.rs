@@ -5,8 +5,7 @@ use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MF_API_VERSION, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
@@ -26,27 +25,34 @@ pub fn probe_mft_codecs() -> Vec<VideoCodec> {
         if MFStartup(MF_API_VERSION, MFSTARTUP_LITE).is_err() {
             return out;
         }
-        if has_mft_encoder(MFVideoFormat_HEVC) {
+        // Only advertise synchronous MFT encoders that we can drive without async event locks.
+        // Prioritize hardware MFTs over software ones.
+        let sync_hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+        let sync_sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+        if has_mft_encoder(MFVideoFormat_HEVC, sync_hw)
+            || has_mft_encoder(MFVideoFormat_HEVC, sync_sw)
+        {
             out.push(VideoCodec::Hevc);
         }
-        if has_mft_encoder(MFVideoFormat_H264) {
+        if has_mft_encoder(MFVideoFormat_H264, sync_hw)
+            || has_mft_encoder(MFVideoFormat_H264, sync_sw)
+        {
             out.push(VideoCodec::H264);
         }
     }
     out
 }
 
-unsafe fn has_mft_encoder(subtype: windows::core::GUID) -> bool {
+unsafe fn has_mft_encoder(
+    subtype: windows::core::GUID,
+    flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
+) -> bool {
     let out_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
     };
     let mut activate: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    let flags = MFT_ENUM_FLAG_HARDWARE
-        | MFT_ENUM_FLAG_SYNCMFT
-        | MFT_ENUM_FLAG_ASYNCMFT
-        | MFT_ENUM_FLAG_SORTANDFILTER;
 
     let ok = unsafe {
         MFTEnumEx(
@@ -85,8 +91,13 @@ unsafe impl Send for MftEncoder {}
 impl MftEncoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_mbps: u32, codec: VideoCodec) -> Result<Self> {
         let actual_codec = match codec {
+            VideoCodec::Av1 => {
+                return Err(anyhow!(
+                    "Windows MFT fallback does not support AV1 encoding; use H.264/HEVC or NVENC"
+                ));
+            }
             VideoCodec::Hevc => VideoCodec::Hevc,
-            _ => VideoCodec::H264,
+            VideoCodec::H264 | VideoCodec::Auto => VideoCodec::H264,
         };
         let subtype = match actual_codec {
             VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -101,21 +112,35 @@ impl MftEncoder {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: subtype,
             };
+            // Prefer synchronous hardware MFT first, then synchronous software MFT.
+            // Async MFTs require MF_TRANSFORM_ASYNC_UNLOCK + IMFMediaEventGenerator loop.
             let mut activate: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count = 0u32;
-            let flags = MFT_ENUM_FLAG_HARDWARE
-                | MFT_ENUM_FLAG_SYNCMFT
-                | MFT_ENUM_FLAG_ASYNCMFT
-                | MFT_ENUM_FLAG_SORTANDFILTER;
-
-            MFTEnumEx(
+            let hw_flags =
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+            let _ = MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                flags,
+                hw_flags,
                 None,
                 Some(&out_info),
                 &mut activate,
                 &mut count,
-            )?;
+            );
+            if count == 0 || activate.is_null() {
+                if !activate.is_null() {
+                    CoTaskMemFree(Some(activate as *const _));
+                    activate = std::ptr::null_mut();
+                }
+                let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    sw_flags,
+                    None,
+                    Some(&out_info),
+                    &mut activate,
+                    &mut count,
+                )?;
+            }
 
             if count == 0 || activate.is_null() {
                 return Err(anyhow!("No Windows Media Foundation encoder found for {:?}", actual_codec));
@@ -271,35 +296,52 @@ impl VideoEncoder for MftEncoder {
     }
 }
 
+/// Single-pass cache-friendly BT.601 BGRA -> NV12 conversion.
+/// Processes 2x2 pixel blocks together so the framebuffer is read once instead of twice.
 fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut [u8]) {
     let y_size = w * h;
     let (y_plane, uv_plane) = nv12.split_at_mut(y_size);
+    let bgra_stride = w * 4;
+    let even_h = h & !1;
+    let even_w = w & !1;
 
-    for y in 0..h {
-        let row_in = y * w * 4;
-        let row_y = y * w;
-        for x in 0..w {
-            let p = row_in + x * 4;
-            let b = bgra[p] as i32;
-            let g = bgra[p + 1] as i32;
-            let r = bgra[p + 2] as i32;
-            let y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_plane[row_y + x] = y_val.clamp(0, 255) as u8;
-        }
-    }
+    for y in (0..even_h).step_by(2) {
+        let row0 = &bgra[y * bgra_stride..(y + 1) * bgra_stride];
+        let row1 = &bgra[(y + 1) * bgra_stride..(y + 2) * bgra_stride];
+        let y_row0 = &mut y_plane[y * w..(y + 1) * w];
+        let y_row1 = &mut y_plane[(y + 1) * w..(y + 2) * w];
+        let uv_row = &mut uv_plane[(y / 2) * w..(y / 2 + 1) * w];
 
-    for y in (0..h).step_by(2) {
-        let row_in = y * w * 4;
-        let row_uv = (y / 2) * w;
-        for x in (0..w).step_by(2) {
-            let p = row_in + x * 4;
-            let b = bgra[p] as i32;
-            let g = bgra[p + 1] as i32;
-            let r = bgra[p + 2] as i32;
-            let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            uv_plane[row_uv + x] = u_val.clamp(0, 255) as u8;
-            uv_plane[row_uv + x + 1] = v_val.clamp(0, 255) as u8;
+        for x in (0..even_w).step_by(2) {
+            let p = x * 4;
+            let b00 = row0[p] as i32;
+            let g00 = row0[p + 1] as i32;
+            let r00 = row0[p + 2] as i32;
+
+            let b01 = row0[p + 4] as i32;
+            let g01 = row0[p + 5] as i32;
+            let r01 = row0[p + 6] as i32;
+
+            let b10 = row1[p] as i32;
+            let g10 = row1[p + 1] as i32;
+            let r10 = row1[p + 2] as i32;
+
+            let b11 = row1[p + 4] as i32;
+            let g11 = row1[p + 5] as i32;
+            let r11 = row1[p + 6] as i32;
+
+            y_row0[x] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row0[x + 1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row1[x] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row1[x + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(0, 255) as u8;
+
+            // Average chroma over the 2x2 block to reduce color aliasing on text and UI edges.
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            uv_row[x] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+            uv_row[x + 1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
         }
     }
 }

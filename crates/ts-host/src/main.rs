@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 pub mod audio;
 pub mod gui;
 pub mod input;
@@ -15,6 +17,7 @@ use crate::streaming::{
     audio_send_loop, recv_loop, video_send_loop_with_cipher, HostStreamController, LiveVideoConfig,
 };
 use crate::video::capture::{list_displays, CaptureSession};
+use crate::video::virtual_display::{is_sudovda_available, prepare_session_display, ActiveDisplayGuard};
 use crate::video::HostVideoCapabilities;
 use anyhow::Result;
 use clap::Parser;
@@ -64,6 +67,9 @@ struct Args {
     /// Register TurboStream Host as a Windows SYSTEM service for autostart + UAC interaction
     #[arg(long)]
     install_autostart: bool,
+    /// Register the service pointing to the current executable path (used by NSIS custom install dirs)
+    #[arg(long)]
+    in_place: bool,
     /// Unregister TurboStream Host service and autostart
     #[arg(long)]
     uninstall_autostart: bool,
@@ -147,20 +153,31 @@ struct SharedHostState {
     active_client_id: Mutex<Option<String>>,
     disconnect_notify: Notify,
     live_controller: Mutex<Option<HostStreamController>>,
+    active_display: Mutex<Option<ActiveDisplayGuard>>,
     video_caps: HostVideoCapabilities,
     cached_devices: Mutex<(Instant, Vec<DisplayEntry>, Vec<String>)>,
     last_telemetry_sample: Mutex<(Instant, u64, u64)>,
 }
 
 /// Select the negotiated stream codec.
-/// Client's explicit codec choice (or LegacyLowSpec safety cap) takes priority over
-/// host defaults so low-spec laptops are never forced onto HEVC/AV1 by a modern host.
+/// Priority:
+/// 1. Client's explicit codec choice (when not Auto) if supported by host.
+/// 2. LegacyLowSpec preset prefers H.264.
+/// 3. Host explicit preference if present in client's hardware-decoded codecs.
+/// 4. Intersection of host codecs and client hardware-decoded codecs (AV1 > HEVC > H.264).
+/// 5. Fallback to common supported codecs, then H.264.
 fn select_negotiated_codec(
     host_codecs: &[VideoCodec],
     host_pref: VideoCodec,
     host_preset: QualityPreset,
     req: &HandshakeRequest,
 ) -> VideoCodec {
+    let client_hw = if !req.hw_codecs.is_empty() {
+        req.hw_codecs.as_slice()
+    } else {
+        req.supported_codecs.as_slice()
+    };
+
     if req.preferred_codec != VideoCodec::Auto
         && host_codecs.contains(&req.preferred_codec)
         && (req.supported_codecs.is_empty() || req.supported_codecs.contains(&req.preferred_codec))
@@ -177,9 +194,15 @@ fn select_negotiated_codec(
 
     if host_pref != VideoCodec::Auto
         && host_codecs.contains(&host_pref)
-        && req.supported_codecs.contains(&host_pref)
+        && client_hw.contains(&host_pref)
     {
         return host_pref;
+    }
+
+    for candidate in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+        if host_codecs.contains(&candidate) && client_hw.contains(&candidate) {
+            return candidate;
+        }
     }
 
     req.supported_codecs
@@ -242,31 +265,51 @@ impl HostAuthProvider for SharedHostState {
         let cfg = self.config.lock().unwrap().clone();
         let host_codecs = self.video_caps.supported_codecs();
 
+        // Release any previous session display guard before preparing a new one.
+        *self.active_display.lock().unwrap() = None;
+
+        let display_guard = prepare_session_display(
+            cfg.display_index,
+            cfg.use_virtual_display,
+            cfg.allow_physical_res_change,
+            req.match_resolution,
+            req.width,
+            req.height,
+            req.refresh_rate.max(req.fps),
+        );
+        let host_w = display_guard.width;
+        let host_h = display_guard.height;
+        let using_virtual_display = display_guard.is_virtual;
+        *self.active_display.lock().unwrap() = Some(display_guard);
+
         let chosen_codec =
-            select_negotiated_codec(&host_codecs, cfg.preferred_codec, cfg.quality_preset, req);
+            select_negotiated_codec(&host_codecs, cfg.preferred_codec, req.quality_preset, req);
 
-        // Determine preset-based FPS / Bitrate if Auto
-        let (fps, bitrate) = match (req.quality_preset, cfg.quality_preset) {
-            (QualityPreset::LegacyLowSpec, _) | (_, QualityPreset::LegacyLowSpec) => {
-                (60.min(req.fps.max(30)), req.bitrate.clamp(6, 15))
-            }
-            (QualityPreset::UltraLowLatency, _) | (_, QualityPreset::UltraLowLatency) => {
-                (req.fps.max(cfg.fps).clamp(60, 144), req.bitrate.max(cfg.bitrate_mbps).clamp(20, 80))
-            }
-            _ => {
-                let f = if req.fps > 0 { req.fps } else { cfg.fps };
-                let b = if req.bitrate > 0 { req.bitrate } else { cfg.bitrate_mbps };
-                (f, b)
-            }
+        // Client is the primary source of truth; host validates against real hardware capabilities
+        // and explicit host safety caps (max_fps / max_bitrate_mbps). Host preset only acts as a
+        // tie-breaker when the client explicitly asks for Auto.
+        let effective_preset = if req.quality_preset != QualityPreset::Auto {
+            req.quality_preset
+        } else {
+            QualityPreset::Auto
         };
+        let available_for_preset = vec![chosen_codec];
+        let (_c, preset_fps, preset_bitrate) = effective_preset.resolve(
+            &available_for_preset,
+            host_w,
+            host_h,
+            req.refresh_rate.max(req.fps),
+            chosen_codec,
+            req.fps,
+            req.bitrate,
+        );
 
-        let displays = list_displays();
-        let (host_w, host_h) = displays
-            .iter()
-            .find(|d| d.index == cfg.display_index)
-            .or_else(|| displays.first())
-            .map(|d| (d.width, d.height))
-            .unwrap_or((1920, 1080));
+        let max_fps = cfg.max_fps.clamp(ts_protocol::MIN_FPS, ts_protocol::MAX_FPS);
+        let max_bitrate = cfg
+            .max_bitrate_mbps
+            .clamp(ts_protocol::MIN_BITRATE_MBPS, ts_protocol::MAX_BITRATE_MBPS);
+        let fps = preset_fps.clamp(ts_protocol::MIN_FPS, max_fps);
+        let bitrate = preset_bitrate.clamp(ts_protocol::MIN_BITRATE_MBPS, max_bitrate);
 
         StreamNegotiation {
             codec: chosen_codec,
@@ -274,6 +317,7 @@ impl HostAuthProvider for SharedHostState {
             bitrate,
             host_width: host_w,
             host_height: host_h,
+            using_virtual_display,
         }
     }
 }
@@ -295,9 +339,10 @@ async fn async_main(args: Args) -> Result<()> {
         info!("⚠️ Running as Administrator (not SYSTEM). Install service via GUI or --install-autostart for full UAC support.");
     }
 
-    check_and_configure_uac();
-
     let mut cfg = load_host_config();
+    if cfg.disable_uac_secure_desktop {
+        check_and_configure_uac();
+    }
     if !args.worker {
         let mut changed = false;
         if let Some(p) = args.port {
@@ -354,6 +399,7 @@ async fn async_main(args: Args) -> Result<()> {
         active_client_id: Mutex::new(None),
         disconnect_notify: Notify::new(),
         live_controller: Mutex::new(None),
+        active_display: Mutex::new(None),
         video_caps,
         cached_devices: Mutex::new((
             Instant::now() - Duration::from_secs(60),
@@ -432,6 +478,7 @@ async fn async_main(args: Args) -> Result<()> {
                 fps: negotiated.fps,
                 bitrate_mbps: negotiated.bitrate,
                 resolution: format!("{}x{}", negotiated.host_width, negotiated.host_height),
+                using_virtual_display: negotiated.using_virtual_display,
                 actual_fps: 0,
                 nacks_per_sec: 0,
                 idrs_total: 0,
@@ -439,10 +486,17 @@ async fn async_main(args: Args) -> Result<()> {
         }
 
         let cur_cfg = state.config.lock().unwrap().clone();
+        let capture_display_idx = state
+            .active_display
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|g| g.display_index)
+            .unwrap_or(cur_cfg.display_index);
 
         let mut capture_opt = None;
         for _ in 0..10 {
-            match CaptureSession::new(cur_cfg.display_index) {
+            match CaptureSession::new(capture_display_idx) {
                 Ok(c) => {
                     capture_opt = Some(c);
                     break;
@@ -455,6 +509,7 @@ async fn async_main(args: Args) -> Result<()> {
         }
         let Some(capture) = capture_opt else {
             tracing::error!("Failed to init DXGI after retries.");
+            *state.active_display.lock().unwrap() = None;
             *state.active_client.lock().unwrap() = None;
             continue;
         };
@@ -474,7 +529,7 @@ async fn async_main(args: Args) -> Result<()> {
         let force_idr = Arc::new(AtomicBool::new(false));
         let controller = HostStreamController {
             video_cfg: Arc::new(Mutex::new(LiveVideoConfig {
-                display_index: cur_cfg.display_index,
+                display_index: capture_display_idx,
                 fps: negotiated.fps,
                 bitrate_mbps: negotiated.bitrate,
                 codec: negotiated.codec,
@@ -484,6 +539,8 @@ async fn async_main(args: Args) -> Result<()> {
             force_idr,
             audio: audio_sys.as_ref().map(|a| a.controller()),
             telemetry: Arc::new(streaming::HostStreamTelemetry::default()),
+            max_fps: cur_cfg.max_fps,
+            max_bitrate_mbps: cur_cfg.max_bitrate_mbps,
         };
         *state.live_controller.lock().unwrap() = Some(controller.clone());
 
@@ -563,6 +620,7 @@ async fn async_main(args: Args) -> Result<()> {
 
         drop(audio_sys);
         *state.live_controller.lock().unwrap() = None;
+        *state.active_display.lock().unwrap() = None;
         *state.active_client.lock().unwrap() = None;
         *state.active_client_id.lock().unwrap() = None;
     }
@@ -647,6 +705,12 @@ fn handle_ipc_request(state: &SharedHostState, req: IpcRequest) -> IpcResponse {
             if let (Some(cli), Some(ctrl)) =
                 (&mut active_client, &*state.live_controller.lock().unwrap())
             {
+                {
+                    let v = ctrl.video_cfg.lock().unwrap();
+                    cli.fps = v.fps;
+                    cli.bitrate_mbps = v.bitrate_mbps;
+                    cli.codec = v.codec;
+                }
                 let frames_now = ctrl.telemetry.frames_sent.load(Ordering::Relaxed);
                 let nacks_now = ctrl.telemetry.nacks_served.load(Ordering::Relaxed);
                 let idrs_now = ctrl.telemetry.idrs_sent.load(Ordering::Relaxed);
@@ -668,6 +732,7 @@ fn handle_ipc_request(state: &SharedHostState, req: IpcRequest) -> IpcResponse {
                 pin_ttl_secs,
                 supported_codecs: state.video_caps.supported_codecs(),
                 encoder_backend: backend,
+                sudovda_available: is_sudovda_available(),
                 displays,
                 audio_outputs,
                 config: state.config.lock().unwrap().clone(),
@@ -687,26 +752,66 @@ fn handle_ipc_request(state: &SharedHostState, req: IpcRequest) -> IpcResponse {
             IpcResponse::PinGenerated { pin, ttl_secs: 120 }
         }
         IpcRequest::UpdateConfig(mut new_cfg) => {
-            // Preserve paired_clients list owned by host
-            let existing_paired = state.config.lock().unwrap().paired_clients.clone();
+            let (prev_cfg, existing_paired) = {
+                let g = state.config.lock().unwrap();
+                (g.clone(), g.paired_clients.clone())
+            };
             new_cfg.paired_clients = existing_paired;
 
+            let max_fps = new_cfg
+                .max_fps
+                .clamp(ts_protocol::MIN_FPS, ts_protocol::MAX_FPS);
+            let max_bitrate = new_cfg
+                .max_bitrate_mbps
+                .clamp(ts_protocol::MIN_BITRATE_MBPS, ts_protocol::MAX_BITRATE_MBPS);
+            new_cfg.max_fps = max_fps;
+            new_cfg.max_bitrate_mbps = max_bitrate;
+
             if let Some(ref ctrl) = *state.live_controller.lock().unwrap() {
+                // Only push video changes that the host operator actually modified so
+                // saving audio/security settings never clobbers the client's negotiated stream.
                 let mut v = ctrl.video_cfg.lock().unwrap();
-                v.display_index = new_cfg.display_index;
-                v.fps = new_cfg.fps;
-                v.bitrate_mbps = new_cfg.bitrate_mbps;
-                if new_cfg.preferred_codec != VideoCodec::Auto {
-                    v.codec = new_cfg.preferred_codec;
+                let mut video_changed = false;
+                if new_cfg.display_index != prev_cfg.display_index {
+                    v.display_index = new_cfg.display_index;
+                    video_changed = true;
                 }
-                let updated_codec = v.codec;
-                v.preset = new_cfg.quality_preset;
+                if new_cfg.fps != prev_cfg.fps {
+                    v.fps = new_cfg.fps.clamp(ts_protocol::MIN_FPS, max_fps);
+                    video_changed = true;
+                } else if v.fps > max_fps {
+                    v.fps = max_fps;
+                    video_changed = true;
+                }
+                if new_cfg.bitrate_mbps != prev_cfg.bitrate_mbps {
+                    v.bitrate_mbps = new_cfg
+                        .bitrate_mbps
+                        .clamp(ts_protocol::MIN_BITRATE_MBPS, max_bitrate);
+                    video_changed = true;
+                } else if v.bitrate_mbps > max_bitrate {
+                    v.bitrate_mbps = max_bitrate;
+                    video_changed = true;
+                }
+                if new_cfg.preferred_codec != prev_cfg.preferred_codec
+                    && new_cfg.preferred_codec != VideoCodec::Auto
+                {
+                    v.codec = new_cfg.preferred_codec;
+                    video_changed = true;
+                }
+                if new_cfg.quality_preset != prev_cfg.quality_preset {
+                    v.preset = new_cfg.quality_preset;
+                    video_changed = true;
+                }
+                let (updated_fps, updated_bitrate, updated_codec) =
+                    (v.fps, v.bitrate_mbps, v.codec);
                 drop(v);
-                ctrl.video_gen.fetch_add(1, Ordering::SeqCst);
+                if video_changed {
+                    ctrl.video_gen.fetch_add(1, Ordering::SeqCst);
+                }
 
                 if let Some(ref mut cli) = *state.active_client.lock().unwrap() {
-                    cli.fps = new_cfg.fps;
-                    cli.bitrate_mbps = new_cfg.bitrate_mbps;
+                    cli.fps = updated_fps;
+                    cli.bitrate_mbps = updated_bitrate;
                     cli.codec = updated_codec;
                 }
 
@@ -850,30 +955,31 @@ fn ensure_elevation() {
 }
 
 fn install_autostart(args: &Args) -> Result<()> {
-    let cfg = load_host_config();
-    let port = args.port.unwrap_or(cfg.port);
-    let bitrate = args.bitrate.unwrap_or(cfg.bitrate_mbps);
-    let fps = args.fps.unwrap_or(cfg.fps);
-    let bind = args.bind.clone().unwrap_or(cfg.bind_ip);
-
     if !service::is_elevated() {
         let current_exe = std::env::current_exe()?;
+        let mut arg_list = vec!["'--install-autostart'".to_string()];
+        if args.in_place {
+            arg_list.push("'--in-place'".to_string());
+        }
         let script = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '--install-autostart','--port','{}','--bitrate','{}','--fps','{}','--bind','{}' -Verb RunAs -Wait",
+            "$p = Start-Process -FilePath '{}' -ArgumentList @({}) -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
             current_exe.display().to_string().replace('\'', "''"),
-            port,
-            bitrate,
-            fps,
-            bind.replace('\'', "''")
+            arg_list.join(", ")
         );
-        let _ = std::process::Command::new("powershell")
+        let status = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
-            .status();
+            .status()?;
+        if !status.success() {
+            return Err(anyhow::anyhow!(
+                "Elevated service installation failed or was cancelled (status: {})",
+                status
+            ));
+        }
         return Ok(());
     }
 
     let _ = load_or_create_secret(args.secret.as_deref())?;
-    let installed_path = service::install_system_service(port, bitrate, fps, &bind)?;
+    let installed_path = service::install_system_service(args.in_place)?;
     println!("✅ TurboStreamHost Windows Service installed at {}", installed_path.display());
     Ok(())
 }
@@ -882,12 +988,18 @@ fn uninstall_autostart() -> Result<()> {
     if !service::is_elevated() {
         let current_exe = std::env::current_exe()?;
         let script = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '--uninstall-autostart' -Verb RunAs -Wait",
+            "$p = Start-Process -FilePath '{}' -ArgumentList '--uninstall-autostart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
             current_exe.display().to_string().replace('\'', "''")
         );
-        let _ = std::process::Command::new("powershell")
+        let status = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
-            .status();
+            .status()?;
+        if !status.success() {
+            return Err(anyhow::anyhow!(
+                "Elevated service removal failed or was cancelled (status: {})",
+                status
+            ));
+        }
         return Ok(());
     }
     service::uninstall_system_service()?;
@@ -907,18 +1019,21 @@ mod tests {
     ) -> HandshakeRequest {
         HandshakeRequest {
             magic: 0,
-            version: 3,
+            version: 4,
             mode: HandshakeMode::Stream,
             client_nonce: [0u8; 32],
             client_id: None,
-            supported_codecs: supported,
+            supported_codecs: supported.clone(),
+            hw_codecs: supported,
             preferred_codec: preferred,
             quality_preset: preset,
             hardware_tier: HardwareTier::Balanced,
             width: 1920,
             height: 1080,
+            refresh_rate: 60,
+            match_resolution: true,
             fps: 60,
-            bitrate: 15,
+            bitrate: 20,
             udp_port: 9871,
         }
     }
@@ -966,6 +1081,21 @@ mod tests {
         assert_eq!(
             select_negotiated_codec(&host_codecs, VideoCodec::Hevc, QualityPreset::Auto, &req),
             VideoCodec::Hevc
+        );
+    }
+
+    #[test]
+    fn auto_avoids_software_only_av1_or_hevc() {
+        let host_codecs = vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        let mut req = dummy_req(
+            vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::Auto,
+            QualityPreset::Auto,
+        );
+        req.hw_codecs = vec![VideoCodec::H264];
+        assert_eq!(
+            select_negotiated_codec(&host_codecs, VideoCodec::Hevc, QualityPreset::Auto, &req),
+            VideoCodec::H264
         );
     }
 }

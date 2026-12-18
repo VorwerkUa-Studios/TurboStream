@@ -9,9 +9,8 @@ fltmc >nul 2>&1 || (
 
 cd /d "%~dp0"
 set "TARGET_EXE=%~dp0ts-host.exe"
-if not exist "%TARGET_EXE%" (
-    set "TARGET_EXE=%~dp0turbostream-rs\ts-host.exe"
-)
+if not exist "%TARGET_EXE%" set "TARGET_EXE=%~dp0target\release\ts-host.exe"
+if not exist "%TARGET_EXE%" set "TARGET_EXE=%~dp0turbostream-rs\ts-host.exe"
 
 if not exist "%TARGET_EXE%" (
     echo [ERROR] ts-host.exe not found in %~dp0

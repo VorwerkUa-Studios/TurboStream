@@ -22,18 +22,31 @@ install_runtime_dependencies() {
 
     if command -v apt-get >/dev/null 2>&1; then
         run_as_root apt-get update
+        local alsa_pkg="libasound2"
+        if apt-cache show libasound2t64 >/dev/null 2>&1; then
+            alsa_pkg="libasound2t64"
+        fi
         run_as_root apt-get install -y --no-install-recommends \
-            libsdl2-2.0-0 libasound2 ffmpeg libva2 libva-drm2 libx11-6 \
-            libxcursor1 libxrandr2 libxi6 libgl1
+            libsdl2-2.0-0 "$alsa_pkg" ffmpeg libva2 libva-drm2 vainfo \
+            libx11-6 libxcursor1 libxrandr2 libxi6 libxkbcommon0 \
+            libwayland-client0 libwayland-egl1 libgl1 libgl1-mesa-dri
+        # Best-effort VA-API drivers for Intel/AMD hardware decoding
+        run_as_root apt-get install -y --no-install-recommends intel-media-va-driver mesa-va-drivers || true
     elif command -v dnf >/dev/null 2>&1; then
         run_as_root dnf install -y \
-            SDL2 alsa-lib ffmpeg-free-libs libva libX11 libXcursor libXrandr libXi mesa-libGL
+            SDL2 alsa-lib ffmpeg-free-libs libva libva-utils \
+            libX11 libXcursor libXrandr libXi libxkbcommon \
+            wayland-client wayland-egl mesa-libGL mesa-va-drivers
     elif command -v pacman >/dev/null 2>&1; then
         run_as_root pacman -S --needed --noconfirm \
-            sdl2 alsa-lib ffmpeg libva libx11 libxcursor libxrandr libxi mesa
+            sdl2 alsa-lib ffmpeg libva libva-utils \
+            libx11 libxcursor libxrandr libxi libxkbcommon \
+            wayland mesa
     elif command -v xbps-install >/dev/null 2>&1; then
         run_as_root xbps-install -Sy \
-            SDL2 alsa-lib ffmpeg libva libX11 libXcursor libXrandr libXi MesaLib
+            SDL2 alsa-lib ffmpeg libva libva-utils \
+            libX11 libXcursor libXrandr libXi libxkbcommon \
+            wayland MesaLib mesa-vaapi
     else
         echo "No supported package manager found; skipping runtime dependency installation." >&2
     fi
@@ -55,6 +68,12 @@ verify_binary() {
         if [[ -n "$missing" ]]; then
             echo "TurboStream Client has unresolved runtime libraries:" >&2
             echo "$missing" >&2
+            if echo "$missing" | grep -q "libav"; then
+                echo "" >&2
+                echo "This prebuilt binary was linked against a different FFmpeg SONAME than your distro provides." >&2
+                echo "Download the matching TurboStream-Linux-*.tar.gz release archive (e.g. ubuntu22.04 vs ubuntu24.04)," >&2
+                echo "or build locally against your system FFmpeg using ./install-linux.sh from the repository." >&2
+            fi
             exit 1
         fi
     fi
@@ -104,7 +123,6 @@ case "${1:-}" in
         echo "Usage: $0 [--no-deps|--uninstall]"
         ;;
     "")
-        verify_binary
         install_runtime_dependencies
         verify_binary
         install_client

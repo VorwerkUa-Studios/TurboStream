@@ -95,7 +95,7 @@ impl AudioFecDecoder {
         let group_id = if is_fec {
             header.sequence // The FEC packet's sequence is the group start
         } else {
-            header.sequence - (header.sequence % FEC_GROUP_SIZE)
+            header.sequence.wrapping_sub(header.sequence % FEC_GROUP_SIZE)
         };
 
         let group = self.groups.entry(group_id).or_insert_with(FecGroup::new);
@@ -116,8 +116,9 @@ impl AudioFecDecoder {
             self.groups.remove(&group_id);
         } else if group.packets.len() == expected_count - 1 && group.parity.is_some() {
             // Exactly 1 packet was lost in this group, and we have parity! Recover it.
-            let mut missing_seq = 0;
-            for seq in group_id..(group_id + FEC_GROUP_SIZE) {
+            let mut missing_seq = group_id;
+            for offset in 0..FEC_GROUP_SIZE {
+                let seq = group_id.wrapping_add(offset);
                 if !group.packets.contains_key(&seq) {
                     missing_seq = seq;
                     break;
@@ -126,21 +127,16 @@ impl AudioFecDecoder {
 
             let parity = group.parity.as_ref().unwrap();
             let header_len = (FEC_GROUP_SIZE * 2) as usize;
-            
-            if parity.len() >= header_len {
-                let missing_idx = (missing_seq - group_id) as usize;
-                
-                let mut recovered_len_bytes = [parity[missing_idx * 2], parity[missing_idx * 2 + 1]];
-                for (seq, p) in &group.packets {
-                    let idx = (seq - group_id) as usize;
-                    let len_bytes = (p.len() as u16).to_be_bytes();
-                    recovered_len_bytes[idx % 2] ^= len_bytes[0];
-                    recovered_len_bytes[(idx + 1) % 2] ^= len_bytes[1];
-                }
-                
-                let recovered_len = u16::from_be_bytes(recovered_len_bytes) as usize;
 
-                if recovered_len + header_len <= parity.len() {
+            if parity.len() >= header_len {
+                // Parity header stores each packet's exact length at [i*2 .. i*2+2] (not XORed).
+                let missing_idx = missing_seq.wrapping_sub(group_id) as usize;
+                let recovered_len = u16::from_be_bytes([
+                    parity[missing_idx * 2],
+                    parity[missing_idx * 2 + 1],
+                ]) as usize;
+
+                if recovered_len > 0 && recovered_len + header_len <= parity.len() {
                     let mut recovered_payload = vec![0u8; recovered_len];
                     for i in 0..recovered_len {
                         let mut byte = parity[header_len + i];
@@ -165,5 +161,48 @@ impl AudioFecDecoder {
         });
 
         ready_packets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ChannelId;
+
+    #[test]
+    fn fec_recovers_single_lost_audio_packet_with_exact_length() {
+        let mut enc = AudioFecEncoder::new();
+        let mut dec = AudioFecDecoder::new();
+
+        let packets: [&[u8]; 4] = [b"alpha_12", b"beta_1234567", b"gamma_9", b"delta_xyz"];
+        let mut parity_out = None;
+        for (i, p) in packets.iter().enumerate() {
+            if let Some(res) = enc.input(p, i as u16) {
+                parity_out = Some(res);
+            }
+        }
+        let (parity, start_seq) = parity_out.expect("parity emitted");
+
+        // Feed packets 0, 2, 3 (packet 1 is lost).
+        for i in [0usize, 2, 3] {
+            let hdr = PacketHeader {
+                channel: ChannelId::Audio,
+                flags: PacketFlags::NONE,
+                sequence: i as u16,
+                timestamp_us: 0,
+            };
+            let _ = dec.input_packet(&hdr, packets[i]);
+        }
+
+        let fec_hdr = PacketHeader {
+            channel: ChannelId::Audio,
+            flags: PacketFlags::FEC_PARITY,
+            sequence: start_seq,
+            timestamp_us: 0,
+        };
+        let recovered = dec.input_packet(&fec_hdr, &parity);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, 1);
+        assert_eq!(recovered[0].1.as_deref(), Some(packets[1]));
     }
 }

@@ -89,6 +89,9 @@ impl Encoder {
     /// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
     /// ```
     pub fn initialize_with_cuda(cuda_ctx: Arc<CudaContext>) -> Result<Self, EncodeError> {
+        let api = super::api::EncodeAPI::try_get().map_err(|msg| {
+            EncodeError::new(super::result::ErrorKind::NoEncodeDevice, Some(msg))
+        })?;
         let mut encoder = ptr::null_mut();
         let mut session_params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
             version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
@@ -101,11 +104,13 @@ impl Encoder {
         };
 
         if let err @ Err(_) =
-            unsafe { (ENCODE_API.open_encode_session_ex)(&mut session_params, &mut encoder) }
+            unsafe { (api.open_encode_session_ex)(&mut session_params, &mut encoder) }
                 .result_without_string()
         {
             // We are required to destroy the encoder if there was an error.
-            unsafe { (ENCODE_API.destroy_encoder)(encoder) }.result_without_string()?;
+            if !encoder.is_null() {
+                unsafe { (api.destroy_encoder)(encoder) }.result_without_string()?;
+            }
             err?;
         }
 

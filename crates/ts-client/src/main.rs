@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 pub mod audio;
 pub mod gui;
 pub mod video;
@@ -7,7 +9,7 @@ use crate::gui::{ClientLiveIpc, ClientLiveTelemetry};
 use crate::video::decoder::{probe_client_capabilities, DecodedFrame, VideoDecoder};
 use ts_protocol::{
     client_handshake, load_client_config, HandshakeMode, HandshakeRequest, HostControlCommand,
-    SessionCipher, VideoCodec, HANDSHAKE_MAGIC, PROTOCOL_VERSION,
+    QualityPreset, ResolutionMode, SessionCipher, VideoCodec, HANDSHAKE_MAGIC, PROTOCOL_VERSION,
 };
 use ts_protocol::{ChannelId, InputEvent, PacketFlags, PacketHeader};
 use ts_protocol::video_channel::VideoReassembler;
@@ -19,7 +21,7 @@ use clap::Parser;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn map_sdl_scancode_to_win(scancode: sdl2::keyboard::Scancode) -> Option<(u16, u16, bool)> {
@@ -254,10 +256,16 @@ async fn recv_loop(
                 if let Some(expected) = expected_video_seq {
                     let diff = seq.wrapping_sub(expected) as i16;
                     if diff > 0 && diff < 300 {
-                        // Lost packets detected! Send NACKs (up to 50 at a time)
-                        let nacks_to_send = (diff as u16).min(50);
+                        // Lost or reordered packets detected: send deduped NACKs capped per gap
+                        let nacks_to_send = (diff as u16).min(32);
                         for i in 0..nacks_to_send {
+                            if pending_nacks.len() >= 256 {
+                                break;
+                            }
                             let missing_seq = expected.wrapping_add(i);
+                            if pending_nacks.contains_key(&missing_seq) {
+                                continue;
+                            }
                             pending_nacks.insert(missing_seq, (now, 1));
                             let nack_header = PacketHeader {
                                 channel: ChannelId::Video,
@@ -274,6 +282,9 @@ async fn recv_loop(
                                 }
                             }
                         }
+                    } else if diff >= 300 || diff < -300 {
+                        // Large sequence discontinuity: drop stale NACK retries
+                        pending_nacks.clear();
                     }
                 }
 
@@ -580,10 +591,35 @@ async fn run_stream(args: Args) -> Result<()> {
         load_client_secret(None)?
     };
 
+    // Initialize SDL2 early on the main thread so we can detect the client's real monitor resolution & Hz.
+    unsafe {
+        std::env::set_var("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0");
+        std::env::set_var("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
+        std::env::set_var("SDL_GRAB_KEYBOARD", "1");
+    }
+    sdl2::hint::set_with_priority("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0", &sdl2::hint::Hint::Override);
+    sdl2::hint::set_with_priority("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0", &sdl2::hint::Hint::Override);
+    sdl2::hint::set_with_priority("SDL_GRAB_KEYBOARD", "1", &sdl2::hint::Hint::Override);
+    sdl2::hint::set("SDL_VIDEO_X11_NET_WM_PING", "0");
+
+    let sdl_context = sdl2::init().map_err(|e| anyhow::anyhow!(e))?;
+    let video_subsystem = sdl_context.video().map_err(|e| anyhow::anyhow!(e))?;
+    let (screen_w, screen_h, screen_hz) = video_subsystem
+        .current_display_mode(0)
+        .map(|m| {
+            (
+                (m.w.max(640)) as u32,
+                (m.h.max(480)) as u32,
+                (m.refresh_rate.max(30)) as u32,
+            )
+        })
+        .unwrap_or((1920, 1080, 60));
+    info!("Client Display Detected: {}x{} @ {}Hz", screen_w, screen_h, screen_hz);
+
     let caps = probe_client_capabilities();
     info!(
-        "Hardware Probe: {} | Tier={:?} | Codecs={:?}",
-        caps.decoder_backend, caps.hardware_tier, caps.supported_codecs
+        "Hardware Probe: {} | Tier={:?} | HW={:?} | All={:?}",
+        caps.decoder_backend, caps.hardware_tier, caps.hw_codecs, caps.supported_codecs
     );
 
     let cli_codec = args.codec.as_deref().and_then(|s| match s.to_ascii_lowercase().as_str() {
@@ -593,13 +629,51 @@ async fn run_stream(args: Args) -> Result<()> {
         "h264" | "h.264" | "avc" => Some(VideoCodec::H264),
         _ => None,
     });
-    let preferred_codec = cli_codec
+    let quality_preset = if cli_codec.is_some() || args.fps.is_some() || args.bitrate.is_some() {
+        QualityPreset::Custom
+    } else {
+        profile
+            .as_ref()
+            .map(|p| p.quality_preset)
+            .unwrap_or(QualityPreset::Auto)
+    };
+    let manual_codec = cli_codec
         .or_else(|| profile.as_ref().map(|p| p.preferred_codec))
         .unwrap_or(VideoCodec::Auto);
-    let quality_preset = profile
+
+    let res_mode = profile
         .as_ref()
-        .map(|p| p.quality_preset)
-        .unwrap_or(caps.recommended_preset);
+        .map(|p| p.resolution_mode)
+        .unwrap_or(ResolutionMode::MatchClient);
+    let (req_w, req_h, match_resolution) = match res_mode {
+        ResolutionMode::MatchClient => (screen_w, screen_h, true),
+        ResolutionMode::HostNative => (screen_w, screen_h, false),
+        ResolutionMode::Custom => {
+            let cw = profile.as_ref().map(|p| p.custom_width).unwrap_or(screen_w).max(640);
+            let ch = profile.as_ref().map(|p| p.custom_height).unwrap_or(screen_h).max(480);
+            (cw, ch, true)
+        }
+    };
+
+    let hw_pool = if !caps.hw_codecs.is_empty() {
+        &caps.hw_codecs
+    } else {
+        &caps.supported_codecs
+    };
+    let (resolved_codec, resolved_fps, resolved_bitrate) = quality_preset.resolve(
+        hw_pool,
+        req_w,
+        req_h,
+        screen_hz,
+        manual_codec,
+        fps,
+        bitrate,
+    );
+    let preferred_codec = if quality_preset == QualityPreset::Auto && cli_codec.is_none() {
+        VideoCodec::Auto
+    } else {
+        resolved_codec
+    };
 
     // 1. Bind UDP socket first with 4MB buffers (prefer 9871, fallback to any free ephemeral port)
     let socket = match ts_protocol::bind_tuned_udp_socket("0.0.0.0", 9871) {
@@ -617,31 +691,50 @@ async fn run_stream(args: Args) -> Result<()> {
         client_nonce: [0u8; 32],
         client_id,
         supported_codecs: caps.supported_codecs.clone(),
+        hw_codecs: caps.hw_codecs.clone(),
         preferred_codec,
         quality_preset,
         hardware_tier: caps.hardware_tier,
-        width: 1920,
-        height: 1080,
-        fps,
-        bitrate,
+        width: req_w,
+        height: req_h,
+        refresh_rate: screen_hz,
+        match_resolution,
+        fps: resolved_fps,
+        bitrate: resolved_bitrate,
         udp_port,
     };
 
     info!("Connecting to host {}:{}...", target_host, target_port);
-    let (tcp_stream, cipher, negotiated) =
+    let (mut tcp_stream, cipher, negotiated) =
         client_handshake(&target_host, target_port, req, &psk).await?;
     info!(
-        "Authenticated! Stream negotiated: {:?} {}x{} @ {}fps, {}Mbps",
+        "Authenticated! Stream negotiated: {:?} {}x{} (virtual={}) @ {}fps, {}Mbps",
         negotiated.codec,
         negotiated.host_width,
         negotiated.host_height,
+        negotiated.using_virtual_display,
         negotiated.fps,
         negotiated.bitrate
     );
 
     let host_ip = tcp_stream.peer_addr()?.ip();
     let host_udp_addr = std::net::SocketAddr::new(host_ip, target_port + 1);
-    let _tcp_keepalive = tcp_stream;
+    let disconnect_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let disconnect_tcp = disconnect_flag.clone();
+    let tcp_monitor_handle = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 16];
+        loop {
+            match tcp_stream.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    tracing::info!("Host TCP connection closed.");
+                    disconnect_tcp.store(true, Ordering::SeqCst);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
 
     // 3. Channels
     let (video_tx, mut video_rx) = mpsc::channel::<DecodedFrame>(32);
@@ -673,12 +766,15 @@ async fn run_stream(args: Args) -> Result<()> {
 
     let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(no_mic_initial));
     let mic_muted_send = mic_muted.clone();
-    let disconnect_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live_target_fps = Arc::new(AtomicU32::new(negotiated.fps));
+    let live_bitrate_mbps = Arc::new(AtomicU32::new(negotiated.bitrate));
 
     // Listen on stdin for live IPC commands from GUI Launcher
     if args.stream {
         let disconnect_ipc = disconnect_flag.clone();
         let mic_muted_ipc = mic_muted.clone();
+        let fps_ipc = live_target_fps.clone();
+        let bitrate_ipc = live_bitrate_mbps.clone();
         let input_tx_ipc = input_tx.clone();
         let audio_ctrl_ipc = audio_ctrl.clone();
         let mut out_dev = client_cfg.output_audio_device.clone();
@@ -715,11 +811,13 @@ async fn run_stream(args: Args) -> Result<()> {
                             }
                         }
                         ClientLiveIpc::SetHostBitrate(b) => {
+                            bitrate_ipc.store(b, Ordering::Relaxed);
                             let _ = input_tx_ipc.blocking_send(InputEvent::StreamControl(
                                 HostControlCommand::SetBitrateMbps(b),
                             ));
                         }
                         ClientLiveIpc::SetHostFps(f) => {
+                            fps_ipc.store(f, Ordering::Relaxed);
                             let _ = input_tx_ipc.blocking_send(InputEvent::StreamControl(
                                 HostControlCommand::SetFps(f),
                             ));
@@ -794,21 +892,8 @@ async fn run_stream(args: Args) -> Result<()> {
         }
     });
 
-    // 8. SDL2 Main Loop (must run on main thread!)
+    // 8. SDL2 Window (reuses SDL2 context initialized before handshake)
     info!("🚀 Starting SDL2 window...");
-
-    unsafe {
-        std::env::set_var("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0");
-        std::env::set_var("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
-        std::env::set_var("SDL_GRAB_KEYBOARD", "1");
-    }
-    sdl2::hint::set_with_priority("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0", &sdl2::hint::Hint::Override);
-    sdl2::hint::set_with_priority("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0", &sdl2::hint::Hint::Override);
-    sdl2::hint::set_with_priority("SDL_GRAB_KEYBOARD", "1", &sdl2::hint::Hint::Override);
-    sdl2::hint::set("SDL_VIDEO_X11_NET_WM_PING", "0");
-
-    let sdl_context = sdl2::init().map_err(|e| anyhow::anyhow!(e))?;
-    let video_subsystem = sdl_context.video().map_err(|e| anyhow::anyhow!(e))?;
 
     let mut window_builder = video_subsystem.window("TurboStream", host_w.min(1920), host_h.min(1080));
     let window = if windowed {
@@ -821,7 +906,19 @@ async fn run_stream(args: Args) -> Result<()> {
             .build()?
     };
 
-    let mut canvas = window.into_canvas().accelerated().build()?;
+    let mut canvas = match window.into_canvas().accelerated().build() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Accelerated SDL2 renderer unavailable ({}), falling back to software.", e);
+            let mut wb = video_subsystem.window("TurboStream", host_w.min(1920), host_h.min(1080));
+            let w2 = if windowed {
+                wb.position_centered().resizable().build()?
+            } else {
+                wb.position_centered().resizable().fullscreen_desktop().build()?
+            };
+            w2.into_canvas().software().build()?
+        }
+    };
     let texture_creator = canvas.texture_creator();
     let mut texture = texture_creator
         .create_texture_streaming(sdl2::pixels::PixelFormatEnum::NV12, host_w, host_h)
@@ -847,6 +944,11 @@ async fn run_stream(args: Args) -> Result<()> {
         if disconnect_flag.load(std::sync::atomic::Ordering::Relaxed) {
             break 'running;
         }
+        // Coalesce high-polling-rate mouse events (1000Hz+ mice) per tick to avoid flooding KCP.
+        let mut pending_rel_dx: i32 = 0;
+        let mut pending_rel_dy: i32 = 0;
+        let mut pending_abs_pos: Option<(f32, f32)> = None;
+
         // Process SDL2 events → send to host
         for event in event_pump.poll_iter() {
             use sdl2::event::Event;
@@ -932,12 +1034,13 @@ async fn run_stream(args: Args) -> Result<()> {
                 }
                 Event::MouseMotion { x, y, xrel, yrel, .. } => {
                     if relative_mouse {
-                        let _ = input_tx.send(InputEvent::MouseMove { dx: xrel, dy: yrel }).await;
+                        pending_rel_dx = pending_rel_dx.saturating_add(xrel);
+                        pending_rel_dy = pending_rel_dy.saturating_add(yrel);
                     } else {
                         let (win_w, win_h) = canvas.window().size();
-                        let norm_x = (x as f32) / (win_w as f32);
-                        let norm_y = (y as f32) / (win_h as f32);
-                        let _ = input_tx.send(InputEvent::MouseAbsolute { x: norm_x, y: norm_y }).await;
+                        let norm_x = (x as f32) / (win_w.max(1) as f32);
+                        let norm_y = (y as f32) / (win_h.max(1) as f32);
+                        pending_abs_pos = Some((norm_x, norm_y));
                     }
                 }
                 Event::MouseButtonDown { mouse_btn, .. } => {
@@ -996,6 +1099,17 @@ async fn run_stream(args: Args) -> Result<()> {
             }
         }
 
+        // Flush coalesced mouse motion once per event-loop iteration.
+        if pending_rel_dx != 0 || pending_rel_dy != 0 {
+            let _ = input_tx.send(InputEvent::MouseMove {
+                dx: pending_rel_dx,
+                dy: pending_rel_dy,
+            }).await;
+        }
+        if let Some((nx, ny)) = pending_abs_pos {
+            let _ = input_tx.send(InputEvent::MouseAbsolute { x: nx, y: ny }).await;
+        }
+
         // Apply clipboard received from host
         while let Ok(text) = clip_rx.try_recv() {
             let normalized = text.replace("\r\n", "\n");
@@ -1023,10 +1137,17 @@ async fn run_stream(args: Args) -> Result<()> {
                     let q = texture.query();
                     if q.width != width || q.height != height || q.format != sdl2::pixels::PixelFormatEnum::NV12 {
                         tracing::info!("Texture format/resolution changed to NV12 {}x{}", width, height);
-                        texture = texture_creator
-                            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::NV12, width, height)
-                            .expect("Failed to recreate NV12 texture");
-                        canvas.set_logical_size(width, height).expect("Failed to set logical size");
+                        match texture_creator.create_texture_streaming(sdl2::pixels::PixelFormatEnum::NV12, width, height) {
+                            Ok(t) => {
+                                texture = t;
+                                let _ = canvas.set_logical_size(width, height);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to recreate NV12 texture: {}", e);
+                                let _ = recycle_tx.try_send((y_data, uv_data));
+                                continue;
+                            }
+                        }
                     }
 
                     unsafe {
@@ -1050,18 +1171,27 @@ async fn run_stream(args: Args) -> Result<()> {
                     let q = texture.query();
                     if q.width != width || q.height != height || q.format != sdl2::pixels::PixelFormatEnum::IYUV {
                         tracing::info!("Texture format/resolution changed to IYUV {}x{}", width, height);
-                        texture = texture_creator
-                            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::IYUV, width, height)
-                            .expect("Failed to recreate IYUV texture");
-                        canvas.set_logical_size(width, height).expect("Failed to set logical size");
+                        match texture_creator.create_texture_streaming(sdl2::pixels::PixelFormatEnum::IYUV, width, height) {
+                            Ok(t) => {
+                                texture = t;
+                                let _ = canvas.set_logical_size(width, height);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to recreate IYUV texture: {}", e);
+                                continue;
+                            }
+                        }
                     }
 
-                    texture.update_yuv(
+                    if let Err(e) = texture.update_yuv(
                         None,
                         &y_data, y_pitch,
                         &u_data, u_pitch,
                         &v_data, v_pitch,
-                    ).expect("SDL2 update_yuv failed!");
+                    ) {
+                        tracing::warn!("SDL2 update_yuv failed: {}", e);
+                        continue;
+                    }
                 }
             }
 
@@ -1083,9 +1213,10 @@ async fn run_stream(args: Args) -> Result<()> {
                 codec: negotiated.codec.as_str().to_string(),
                 width: host_w,
                 height: host_h,
-                target_fps: negotiated.fps,
+                using_virtual_display: negotiated.using_virtual_display,
+                target_fps: live_target_fps.load(Ordering::Relaxed),
                 actual_fps: (frames_rendered_window as f64 / secs).round() as u32,
-                bitrate_mbps: negotiated.bitrate,
+                bitrate_mbps: live_bitrate_mbps.load(Ordering::Relaxed),
                 decoder_backend: telemetry.decoder_backend.lock().unwrap().clone(),
                 nacks_per_sec: ((nacks_now.saturating_sub(last_nack_count)) as f64 / secs).round() as u32,
                 idrs_total: idrs_now,
@@ -1100,6 +1231,7 @@ async fn run_stream(args: Args) -> Result<()> {
     }
 
     info!("Shutting down...");
+    tcp_monitor_handle.abort();
     recv_handle.abort();
     input_handle.abort();
 

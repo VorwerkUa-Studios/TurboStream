@@ -306,22 +306,34 @@ impl AudioSystem {
                     };
 
                     let mic_channels = mic_supported.channels() as usize;
+                    let mic_rate = mic_supported.sample_rate();
                     let mic_config = StreamConfig {
                         channels: mic_supported.channels(),
-                        sample_rate: mic_supported.sample_rate(),
+                        sample_rate: mic_rate,
                         buffer_size: cpal::BufferSize::Default,
                     };
 
                     let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
                     let cons_cb = mic_cons_shared.clone();
+                    let step = 48_000.0f64 / mic_rate.max(1) as f64;
+                    let mut phase = 0.0f64;
+                    let mut cur_sample = 0.0f32;
                     let stream_res = mic_device.build_output_stream(
                         mic_config,
                         move |data: &mut [f32], _: &_| {
                             if let Ok(mut c) = cons_cb.try_lock() {
                                 for frame in data.chunks_mut(mic_channels) {
-                                    let sample = c.try_pop().unwrap_or(0.0);
+                                    if mic_rate == 48_000 {
+                                        cur_sample = c.try_pop().unwrap_or(0.0);
+                                    } else {
+                                        while phase >= 1.0 {
+                                            cur_sample = c.try_pop().unwrap_or(0.0);
+                                            phase -= 1.0;
+                                        }
+                                        phase += step;
+                                    }
                                     for ch in frame.iter_mut() {
-                                        *ch = sample;
+                                        *ch = cur_sample;
                                     }
                                 }
                             } else {

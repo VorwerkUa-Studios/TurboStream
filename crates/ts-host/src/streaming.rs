@@ -26,6 +26,13 @@ impl Drop for StopOnDrop {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveVideoConfig {
     pub display_index: u32,
@@ -49,6 +56,8 @@ pub struct HostStreamController {
     pub force_idr: Arc<AtomicBool>,
     pub audio: Option<HostAudioController>,
     pub telemetry: Arc<HostStreamTelemetry>,
+    pub max_fps: u32,
+    pub max_bitrate_mbps: u32,
 }
 
 impl HostStreamController {
@@ -58,12 +67,17 @@ impl HostStreamController {
     }
 
     pub fn set_bitrate(&self, mbps: u32) {
-        self.video_cfg.lock().unwrap().bitrate_mbps = mbps.clamp(2, 200);
+        let cap = self
+            .max_bitrate_mbps
+            .clamp(ts_protocol::MIN_BITRATE_MBPS, ts_protocol::MAX_BITRATE_MBPS);
+        self.video_cfg.lock().unwrap().bitrate_mbps =
+            mbps.clamp(ts_protocol::MIN_BITRATE_MBPS, cap);
         self.video_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn set_fps(&self, fps: u32) {
-        self.video_cfg.lock().unwrap().fps = fps.clamp(15, 240);
+        let cap = self.max_fps.clamp(ts_protocol::MIN_FPS, ts_protocol::MAX_FPS);
+        self.video_cfg.lock().unwrap().fps = fps.clamp(ts_protocol::MIN_FPS, cap);
         self.video_gen.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -78,13 +92,13 @@ pub async fn video_send_loop_with_cipher(
     client_addr: std::net::SocketAddr,
     capture: CaptureSession,
     controller: HostStreamController,
-    history: Arc<std::sync::RwLock<Vec<Option<Vec<u8>>>>>,
+    history: Arc<std::sync::RwLock<Vec<Option<Arc<Vec<u8>>>>>>,
     cipher: Arc<SessionCipher>,
 ) -> Result<()> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _stop_guard = StopOnDrop(stop_flag.clone());
 
-    let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<(u16, Vec<u8>)>>(32);
+    let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<(u16, Arc<Vec<u8>>)>>(32);
     let cipher_cap = cipher.clone();
     let ctrl_cap = controller.clone();
 
@@ -114,6 +128,7 @@ pub async fn video_send_loop_with_cipher(
             };
 
             let mut frame_interval = Duration::from_micros(1_000_000 / cur_cfg.fps.max(1) as u64);
+            let mut next_frame_deadline = Instant::now() + frame_interval;
             let mut frame_id: u32 = 0;
             let mut sequence: u16 = 0;
 
@@ -122,6 +137,7 @@ pub async fn video_send_loop_with_cipher(
             let mut render_buffer = vec![0u8; buf_size];
             let mut has_desktop_frame = false;
             let mut consecutive_dxgi_errors: u32 = 0;
+            let mut idr_retry_budget: u8 = 0;
             let mut capture_opt: Option<CaptureSession> = Some(capture);
 
             tracing::info!(
@@ -133,34 +149,47 @@ pub async fn video_send_loop_with_cipher(
                 encoder.codec()
             );
 
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(200));
 
             while !stop_flag.load(Ordering::Relaxed) {
-                let frame_start = Instant::now();
-
                 // Check for live config hot-swap (display, bitrate, fps, codec)
                 let new_gen = ctrl_cap.video_gen.load(Ordering::SeqCst);
                 if new_gen != last_gen {
                     let next_cfg = ctrl_cap.video_cfg.lock().unwrap().clone();
                     let display_changed = next_cfg.display_index != cur_cfg.display_index;
-                    let enc_changed = next_cfg.bitrate_mbps != cur_cfg.bitrate_mbps
-                        || next_cfg.fps != cur_cfg.fps
-                        || next_cfg.codec != cur_cfg.codec;
+                    let codec_changed = next_cfg.codec != cur_cfg.codec;
+                    let rate_changed = next_cfg.bitrate_mbps != cur_cfg.bitrate_mbps
+                        || next_cfg.fps != cur_cfg.fps;
+
+                    let mut need_recreate = codec_changed;
 
                     if display_changed {
                         if let Ok(new_cap) = CaptureSession::new(next_cfg.display_index) {
-                            width = new_cap.width();
-                            height = new_cap.height();
-                            buf_size = (width * height * 4) as usize;
-                            desktop_buffer.resize(buf_size, 0);
-                            render_buffer.resize(buf_size, 0);
+                            if new_cap.width() != width || new_cap.height() != height {
+                                width = new_cap.width();
+                                height = new_cap.height();
+                                buf_size = (width * height * 4) as usize;
+                                desktop_buffer.resize(buf_size, 0);
+                                render_buffer.resize(buf_size, 0);
+                                need_recreate = true;
+                            }
                             has_desktop_frame = false;
                             capture_opt = Some(new_cap);
                         }
                     }
 
-                    if display_changed || enc_changed {
+                    if rate_changed {
                         frame_interval = Duration::from_micros(1_000_000 / next_cfg.fps.max(1) as u64);
+                        next_frame_deadline = Instant::now() + frame_interval;
+                        if !need_recreate {
+                            // Prefer zero-stutter in-place NVENC reconfigure before falling back to full recreate.
+                            if !encoder.try_reconfigure(next_cfg.fps, next_cfg.bitrate_mbps) {
+                                need_recreate = true;
+                            }
+                        }
+                    }
+
+                    if need_recreate {
                         if let Ok(new_enc) = create_video_encoder(
                             width,
                             height,
@@ -268,7 +297,12 @@ pub async fn video_send_loop_with_cipher(
                     match encoder.encode_frame_bgra(frame_to_encode, is_keyframe) {
                         Ok(encoded) => {
                             if is_keyframe && !encoded.is_keyframe {
-                                ctrl_cap.force_idr.store(true, Ordering::Relaxed);
+                                if idr_retry_budget < 2 {
+                                    idr_retry_budget += 1;
+                                    ctrl_cap.force_idr.store(true, Ordering::Relaxed);
+                                }
+                            } else {
+                                idr_retry_budget = 0;
                             }
 
                             if !encoded.data.is_empty() {
@@ -286,7 +320,7 @@ pub async fn video_send_loop_with_cipher(
                                     pkt[2..4].copy_from_slice(&seq.to_be_bytes());
                                     sequence = sequence.wrapping_add(1);
                                     if let Ok(sealed) = cipher_cap.seal_packet(&pkt) {
-                                        sealed_batch.push((seq, sealed));
+                                        sealed_batch.push((seq, Arc::new(sealed)));
                                     }
                                 }
 
@@ -318,9 +352,21 @@ pub async fn video_send_loop_with_cipher(
                     }
                 }
 
-                let elapsed = frame_start.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
+                // Drift-free monotonic frame pacing (prevents periodic beat stutter at 60/120/144Hz).
+                let now = Instant::now();
+                if next_frame_deadline > now {
+                    let rem = next_frame_deadline - now;
+                    if rem > Duration::from_millis(2) {
+                        std::thread::sleep(rem - Duration::from_millis(1));
+                    }
+                    while Instant::now() < next_frame_deadline {
+                        std::thread::yield_now();
+                    }
+                    next_frame_deadline += frame_interval;
+                } else if now - next_frame_deadline > frame_interval * 2 {
+                    next_frame_deadline = now + frame_interval;
+                } else {
+                    next_frame_deadline += frame_interval;
                 }
             }
         })?;
@@ -330,7 +376,7 @@ pub async fn video_send_loop_with_cipher(
         {
             let mut h = history.write().unwrap();
             for (seq, sealed_pkt) in &sealed_batch {
-                h[(*seq as usize) % 4096] = Some(sealed_pkt.clone());
+                h[(*seq as usize) % 4096] = Some(Arc::clone(sealed_pkt));
             }
         }
         for (i, (_seq, sealed_pkt)) in sealed_batch.into_iter().enumerate() {
@@ -338,8 +384,10 @@ pub async fn video_send_loop_with_cipher(
                 tracing::warn!("UDP send error: {}", e);
             }
 
-            if num_packets > 12 && (i + 1) % 4 == 0 {
-                tokio::task::yield_now().await;
+            // Pace large frame bursts (especially IDRs) without throttling 100+ Mbps streams
+            // (Windows 1ms timer resolution: 16 * 1176B / 1ms ≈ 150 Mbps effective pacing ceiling).
+            if num_packets > 24 && (i + 1) % 16 == 0 {
+                tokio::time::sleep(Duration::from_micros(250)).await;
             }
         }
     }
@@ -425,7 +473,7 @@ pub async fn recv_loop(
     mic_tx: mpsc::Sender<Vec<u8>>,
     input_channel: ts_protocol::input_channel::InputChannel,
     mut udp_rx: mpsc::UnboundedReceiver<(Vec<u8>, std::net::SocketAddr)>,
-    history: Arc<std::sync::RwLock<Vec<Option<Vec<u8>>>>>,
+    history: Arc<std::sync::RwLock<Vec<Option<Arc<Vec<u8>>>>>>,
     controller: HostStreamController,
     cipher: Arc<SessionCipher>,
 ) -> Result<()> {
@@ -434,7 +482,7 @@ pub async fn recv_loop(
     let mut last_client_idr = Instant::now() - Duration::from_secs(5);
 
     let input_channel_clip = input_channel.clone();
-    let _clip_handle = tokio::spawn(async move {
+    let _clip_handle = AbortOnDrop(tokio::spawn(async move {
         loop {
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
             if let Ok(Some(text)) = input::get_clipboard_text() {
@@ -446,7 +494,7 @@ pub async fn recv_loop(
                 }
             }
         }
-    });
+    }));
 
     tracing::info!("Host receive loop started (authenticated UDP from {})", client_addr.ip());
 

@@ -4,9 +4,11 @@ use cudarc::driver::CudaContext;
 use nvidia_video_codec_sdk::{
     sys::nvEncodeAPI::{
         GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
-        NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_PIC_TYPE,
-        NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO,
-        _NV_ENC_PIC_FLAGS,
+        NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_INITIALIZE_PARAMS,
+        NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_PIC_TYPE,
+        NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID,
+        NV_ENC_RECONFIGURE_PARAMS, NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_TUNING_INFO,
+        _NV_ENC_PARAMS_RC_MODE, _NV_ENC_PIC_FLAGS,
     },
     EncodePictureParams, Encoder, EncoderInitParams,
 };
@@ -67,6 +69,10 @@ pub struct NvencEncoder {
     height: u32,
     frame_index: u64,
     codec: VideoCodec,
+    encode_guid: GUID,
+    preset_guid: GUID,
+    tuning: NV_ENC_TUNING_INFO,
+    encode_config: NV_ENC_CONFIG,
 }
 
 unsafe impl Send for NvencEncoder {}
@@ -89,9 +95,20 @@ impl NvencEncoder {
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
             VideoCodec::H264 | VideoCodec::Auto => NV_ENC_CODEC_H264_GUID,
         };
-        let preset_guid: GUID = match preset {
-            QualityPreset::UltraLowLatency => NV_ENC_PRESET_P4_GUID,
-            _ => NV_ENC_PRESET_P3_GUID,
+        // NVENC P1 = fastest/lowest latency, P7 = slowest/highest quality.
+        let (preset_guid, tuning): (GUID, NV_ENC_TUNING_INFO) = match preset {
+            QualityPreset::LegacyLowSpec => (
+                NV_ENC_PRESET_P1_GUID,
+                NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            ),
+            QualityPreset::UltraLowLatency => (
+                NV_ENC_PRESET_P2_GUID,
+                NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            ),
+            _ => (
+                NV_ENC_PRESET_P3_GUID,
+                NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY,
+            ),
         };
 
         let cuda_ctx = CudaContext::new(0)
@@ -104,16 +121,17 @@ impl NvencEncoder {
         let encoder = Encoder::initialize_with_cuda(cuda_ctx.clone())
             .map_err(|e| anyhow::anyhow!("Failed to init NVENC: {}", e))?;
 
-        let tuning = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY;
         let mut preset_config = encoder
             .get_preset_config(encode_guid, preset_guid, tuning)
             .map_err(|e| anyhow::anyhow!("Failed to get NVENC preset config: {}", e))?;
 
-        let encode_config = &mut preset_config.presetCfg;
+        let mut encode_config = preset_config.presetCfg;
         let bitrate_bps = bitrate_mbps.max(1) * 1_000_000;
-        let vbv_per_frame = (bitrate_bps / fps.max(1)) * 3;
+        // Strict CBR with tight VBV keeps bitrate smooth and eliminates Wi-Fi/Tailscale burst drops.
+        let vbv_per_frame = (bitrate_bps / fps.max(1)) * 2;
+        encode_config.rcParams.rateControlMode = _NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
         encode_config.rcParams.averageBitRate = bitrate_bps;
-        encode_config.rcParams.maxBitRate = bitrate_bps + bitrate_bps / 4;
+        encode_config.rcParams.maxBitRate = bitrate_bps;
         encode_config.rcParams.vbvBufferSize = vbv_per_frame.max(bitrate_bps / 15);
         encode_config.rcParams.vbvInitialDelay = encode_config.rcParams.vbvBufferSize;
         encode_config.gopLength = u32::MAX;
@@ -152,7 +170,7 @@ impl NvencEncoder {
             .framerate(fps.max(1), 1)
             .display_aspect_ratio(width, height)
             .enable_picture_type_decision()
-            .encode_config(encode_config);
+            .encode_config(&mut encode_config);
 
         let buffer_format = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB;
 
@@ -225,6 +243,10 @@ impl NvencEncoder {
             height,
             frame_index: 0,
             codec: actual_codec,
+            encode_guid,
+            preset_guid,
+            tuning,
+            encode_config,
         })
     }
 }
@@ -310,6 +332,61 @@ impl VideoEncoder for NvencEncoder {
         self.frame_index += 1;
 
         Ok(EncodedFrame { data, is_keyframe })
+    }
+
+    fn try_reconfigure(&mut self, fps: u32, bitrate_mbps: u32) -> bool {
+        let safe_fps = fps.max(1);
+        let bitrate_bps = bitrate_mbps.max(1) * 1_000_000;
+        let vbv_per_frame = (bitrate_bps / safe_fps) * 2;
+
+        let prev_cfg = self.encode_config;
+        self.encode_config.rcParams.rateControlMode = _NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
+        self.encode_config.rcParams.averageBitRate = bitrate_bps;
+        self.encode_config.rcParams.maxBitRate = bitrate_bps;
+        self.encode_config.rcParams.vbvBufferSize = vbv_per_frame.max(bitrate_bps / 15);
+        self.encode_config.rcParams.vbvInitialDelay = self.encode_config.rcParams.vbvBufferSize;
+
+        unsafe {
+            cudarc::driver::sys::cuCtxSetCurrent(self._cuda_ctx.cu_ctx() as *mut _);
+        }
+
+        let mut reconfig = NV_ENC_RECONFIGURE_PARAMS {
+            version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reInitEncodeParams: NV_ENC_INITIALIZE_PARAMS {
+                version: NV_ENC_INITIALIZE_PARAMS_VER,
+                encodeGUID: self.encode_guid,
+                presetGUID: self.preset_guid,
+                encodeWidth: self.width,
+                encodeHeight: self.height,
+                darWidth: self.width,
+                darHeight: self.height,
+                frameRateNum: safe_fps,
+                frameRateDen: 1,
+                enablePTD: 1,
+                tuningInfo: self.tuning,
+                encodeConfig: &mut self.encode_config,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        match self.session.reconfigure(&mut reconfig) {
+            Ok(()) => {
+                tracing::info!(
+                    "NVENC live-reconfigured: {}x{} @ {}fps, {}Mbps (zero-stutter)",
+                    self.width,
+                    self.height,
+                    safe_fps,
+                    bitrate_mbps
+                );
+                true
+            }
+            Err(e) => {
+                self.encode_config = prev_cfg;
+                tracing::warn!("NVENC live reconfigure failed ({}), will recreate encoder.", e);
+                false
+            }
+        }
     }
 
     fn codec(&self) -> VideoCodec {

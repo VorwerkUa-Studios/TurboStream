@@ -1,4 +1,7 @@
-use crate::config::{HardwareTier, PairedClientRecord, QualityPreset, VideoCodec};
+use crate::config::{
+    HardwareTier, PairedClientRecord, QualityPreset, VideoCodec, MAX_BITRATE_MBPS, MAX_FPS,
+    MAX_RESOLUTION_HEIGHT, MAX_RESOLUTION_WIDTH,
+};
 use crate::crypto::{
     compute_hmac, decrypt_blob, derive_session_keys, encrypt_blob, generate_secret_token,
     random_bytes, verify_hmac, SessionCipher,
@@ -12,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 pub const HANDSHAKE_MAGIC: u32 = 0x54555242; // "TURB"
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_HANDSHAKE_MSG_SIZE: usize = 4096;
 pub const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -30,11 +33,14 @@ pub struct HandshakeRequest {
     pub client_nonce: [u8; 32],
     pub client_id: Option<String>,
     pub supported_codecs: Vec<VideoCodec>,
+    pub hw_codecs: Vec<VideoCodec>,
     pub preferred_codec: VideoCodec,
     pub quality_preset: QualityPreset,
     pub hardware_tier: HardwareTier,
     pub width: u32,
     pub height: u32,
+    pub refresh_rate: u32,
+    pub match_resolution: bool,
     pub fps: u32,
     pub bitrate: u32,
     pub udp_port: u16,
@@ -62,6 +68,7 @@ pub struct HandshakeResponse {
     pub negotiated_bitrate: u32,
     pub host_width: u32,
     pub host_height: u32,
+    pub using_virtual_display: bool,
     pub assigned_client_id: Option<String>,
     pub encrypted_token: Option<Vec<u8>>,
 }
@@ -80,6 +87,7 @@ pub struct StreamNegotiation {
     pub bitrate: u32,
     pub host_width: u32,
     pub host_height: u32,
+    pub using_virtual_display: bool,
 }
 
 pub enum HostHandshakeOutcome {
@@ -148,14 +156,18 @@ fn validate_request(req: &HandshakeRequest) -> Result<()> {
             PROTOCOL_VERSION
         ));
     }
-    if req.supported_codecs.len() > 8 {
+    if req.supported_codecs.len() > 8 || req.hw_codecs.len() > 8 {
         return Err(anyhow!("Too many codecs specified"));
     }
     if matches!(req.mode, HandshakeMode::Stream) {
-        if req.width == 0 || req.width > 7680 || req.height == 0 || req.height > 4320 {
+        if req.width == 0
+            || req.width > MAX_RESOLUTION_WIDTH
+            || req.height == 0
+            || req.height > MAX_RESOLUTION_HEIGHT
+        {
             return Err(anyhow!("Invalid display dimensions"));
         }
-        if req.fps > 240 || req.bitrate > 250 {
+        if req.fps > MAX_FPS || req.refresh_rate > 500 || req.bitrate > MAX_BITRATE_MBPS {
             return Err(anyhow!("Invalid stream parameters"));
         }
         if req.udp_port == 0 {
@@ -251,6 +263,7 @@ pub async fn host_handshake(
                         negotiated_bitrate: 15,
                         host_width: 0,
                         host_height: 0,
+                        using_virtual_display: false,
                         assigned_client_id: None,
                         encrypted_token: None,
                     },
@@ -291,6 +304,7 @@ pub async fn host_handshake(
                     negotiated_bitrate: 15,
                     host_width: 0,
                     host_height: 0,
+                    using_virtual_display: false,
                     assigned_client_id: Some(client_id),
                     encrypted_token: Some(encrypted_token),
                 },
@@ -357,6 +371,7 @@ pub async fn host_handshake(
                         negotiated_bitrate: 15,
                         host_width: 0,
                         host_height: 0,
+                        using_virtual_display: false,
                         assigned_client_id: None,
                         encrypted_token: None,
                     },
@@ -377,6 +392,7 @@ pub async fn host_handshake(
                     negotiated_bitrate: negotiated.bitrate,
                     host_width: negotiated.host_width,
                     host_height: negotiated.host_height,
+                    using_virtual_display: negotiated.using_virtual_display,
                     assigned_client_id: None,
                     encrypted_token: None,
                 },
@@ -470,6 +486,7 @@ pub async fn client_handshake(
         bitrate: resp.negotiated_bitrate,
         host_width: resp.host_width,
         host_height: resp.host_height,
+        using_virtual_display: resp.using_virtual_display,
     };
 
     Ok((stream, cipher, negotiated))
@@ -493,13 +510,16 @@ pub async fn client_pair_with_pin(
         client_nonce,
         client_id: None,
         supported_codecs: vec![VideoCodec::H264],
+        hw_codecs: Vec::new(),
         preferred_codec: VideoCodec::Auto,
         quality_preset: QualityPreset::Auto,
         hardware_tier: HardwareTier::Balanced,
         width: 1920,
         height: 1080,
+        refresh_rate: 60,
+        match_resolution: false,
         fps: 60,
-        bitrate: 15,
+        bitrate: 20,
         udp_port: port + 1,
     };
 

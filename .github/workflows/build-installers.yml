@@ -14,8 +14,18 @@ permissions:
 
 jobs:
   linux:
-    name: Linux installer
-    runs-on: ubuntu-22.04
+    name: Linux installer (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: ubuntu-22.04-ffmpeg4
+            archive: TurboStream-Linux-ubuntu22.04.tar.gz
+          - os: ubuntu-24.04
+            label: ubuntu-24.04-ffmpeg6
+            archive: TurboStream-Linux-ubuntu24.04.tar.gz
 
     steps:
       - name: Check out source
@@ -26,6 +36,8 @@ jobs:
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.label }}
 
       - name: Install Linux build dependencies
         run: |
@@ -61,13 +73,13 @@ jobs:
           cp packaging/linux/install.sh dist/turbostream-linux/install.sh
           chmod +x dist/turbostream-linux/turbostream-client
           chmod +x dist/turbostream-linux/install.sh
-          tar -czf dist/TurboStream-Linux.tar.gz -C dist turbostream-linux
+          tar -czf "dist/${{ matrix.archive }}" -C dist turbostream-linux
 
       - name: Upload Linux installer
         uses: actions/upload-artifact@v4
         with:
-          name: TurboStream-Linux
-          path: dist/TurboStream-Linux.tar.gz
+          name: TurboStream-Linux-${{ matrix.label }}
+          path: dist/${{ matrix.archive }}
           if-no-files-found: error
 
   windows:
@@ -84,49 +96,20 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Install CUDA toolkit
-        uses: Jimver/cuda-toolkit@v0.2.24
-        with:
-          cuda: "12.8.1"
-          method: network
+      - name: Build TurboStream (NVENC loaded dynamically at runtime)
+        run: cargo build --release --workspace
 
-      - name: Create NVIDIA SDK import libraries
+      - name: Run unit tests (protocol & host negotiation)
+        run: cargo test --workspace --exclude ts-client
+
+      - name: Download Microsoft VC++ 2015-2022 Redistributable (x64)
         shell: pwsh
         run: |
-          $sdk = Join-Path $PWD "sdk"
-          $libDir = Join-Path $sdk "lib\x64"
-          New-Item -ItemType Directory -Force -Path $libDir | Out-Null
-
-          @"
-          LIBRARY nvEncodeAPI64.dll
-          EXPORTS
-              NvEncodeAPIGetMaxSupportedVersion
-              NvEncodeAPICreateInstance
-          "@ | Set-Content -Encoding ascii (Join-Path $libDir "nvEncodeAPI.def")
-
-          @"
-          LIBRARY nvcuvid.dll
-          EXPORTS
-              cuvidDummy
-          "@ | Set-Content -Encoding ascii (Join-Path $libDir "nvcuvid.def")
-
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $libExe = & $vswhere -latest -find "VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" |
-            Select-Object -First 1
-          if (-not $libExe) {
-            throw "Microsoft lib.exe was not found"
+          New-Item -ItemType Directory -Force -Path dist\deps | Out-Null
+          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "dist\deps\vc_redist.x64.exe"
+          if (-not (Test-Path "dist\deps\vc_redist.x64.exe")) {
+            throw "Failed to download vc_redist.x64.exe"
           }
-
-          & $libExe /nologo /machine:X64 /def:"$libDir\nvEncodeAPI.def" /out:"$libDir\nvEncodeAPI.lib"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to create nvEncodeAPI.lib" }
-
-          & $libExe /nologo /machine:X64 /def:"$libDir\nvcuvid.def" /out:"$libDir\nvcuvid.lib"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to create nvcuvid.lib" }
-
-          Add-Content -Path $env:GITHUB_ENV -Value "NVIDIA_VIDEO_CODEC_SDK_PATH=$sdk"
-
-      - name: Build TurboStream
-        run: cargo build --release --workspace
 
       - name: Install NSIS
         run: choco install nsis --no-progress --yes
@@ -134,7 +117,6 @@ jobs:
       - name: Create Windows installer
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
           & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /V4 packaging\windows\TurboStream.nsi
           if ($LASTEXITCODE -ne 0) { throw "NSIS failed" }
 

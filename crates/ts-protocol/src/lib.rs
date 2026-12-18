@@ -9,9 +9,12 @@ pub mod video_channel;
 
 // Re-export common types
 pub use config::{
-    client_config_dir, client_config_path, host_config_dir, host_config_path, load_client_config,
-    load_host_config, save_client_config, save_host_config, ClientConfig, HardwareTier, HostConfig,
-    PairedClientRecord, QualityPreset, SavedHostProfile, VideoCodec,
+    clamp_nearest_fps, client_config_dir, client_config_path, host_config_dir, host_config_path,
+    load_client_config, load_host_config, recommended_bitrate_mbps, save_client_config,
+    save_host_config, ClientConfig, HardwareTier, HostConfig, PairedClientRecord, PresetSpec,
+    QualityPreset, ResolutionMode, SavedHostProfile, VideoCodec, MAX_BITRATE_MBPS, MAX_FPS,
+    MAX_RESOLUTION_HEIGHT, MAX_RESOLUTION_WIDTH, MIN_BITRATE_MBPS, MIN_FPS,
+    MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH, STANDARD_FPS_OPTIONS,
 };
 pub use crypto::{generate_secret_token, SessionCipher};
 pub use input_channel::InputChannel;

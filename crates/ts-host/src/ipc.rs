@@ -25,6 +25,8 @@ pub struct HostRuntimeStatus {
     pub pin_ttl_secs: u64,
     pub supported_codecs: Vec<VideoCodec>,
     pub encoder_backend: String,
+    #[serde(default)]
+    pub sudovda_available: bool,
     pub displays: Vec<DisplayEntry>,
     pub audio_outputs: Vec<String>,
     pub config: HostConfig,
@@ -38,6 +40,8 @@ pub struct ActiveClientInfo {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub resolution: String,
+    #[serde(default)]
+    pub using_virtual_display: bool,
     #[serde(default)]
     pub actual_fps: u32,
     #[serde(default)]

@@ -20,8 +20,9 @@ install_deps() {
         sudo apt-get update
         sudo apt-get install -y build-essential pkg-config curl libssl-dev \
             libasound2-dev libsdl2-dev libavcodec-dev libavformat-dev \
-            libavutil-dev libswscale-dev libclang-dev libx11-dev \
-            libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev vainfo
+            libavutil-dev libavdevice-dev libavfilter-dev libswresample-dev \
+            libswscale-dev libclang-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libva-dev vainfo
     elif command -v dnf >/dev/null 2>&1; then
         echo "[1/4] Detected Fedora (dnf). Installing dependencies..."
         sudo dnf install -y gcc gcc-c++ pkg-config curl openssl-devel \

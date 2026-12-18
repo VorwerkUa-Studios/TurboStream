@@ -1,10 +1,11 @@
 //! Defines `ENCODE_API`, which is a lazy static of [`EncodeAPI`].
 
 use core::ffi::{c_int, c_void};
+use std::sync::OnceLock;
 
+#[cfg(not(windows))]
+use crate::sys::nvEncodeAPI::{NvEncodeAPICreateInstance, NvEncodeAPIGetMaxSupportedVersion};
 use crate::sys::nvEncodeAPI::{
-    NvEncodeAPICreateInstance,
-    NvEncodeAPIGetMaxSupportedVersion,
     GUID,
     NVENCAPI_MAJOR_VERSION,
     NVENCAPI_MINOR_VERSION,
@@ -38,13 +39,15 @@ use crate::sys::nvEncodeAPI::{
     NV_ENC_TUNING_INFO,
 };
 
+static ENCODE_API_ONCE: OnceLock<Result<EncodeAPI, String>> = OnceLock::new();
+
 lazy_static! {
     /// A lazy static for the Encoder API.
     ///
     /// You should not interact with this directly.
     /// [`Encoder`](crate::Encoder) exposes much of the functionality and provides a nicer API.
     pub static ref ENCODE_API: EncodeAPI =
-        EncodeAPI::new();
+        EncodeAPI::try_get().expect("Failed to load NVIDIA Encode API").clone();
 }
 
 // Function type aliases to shorten later definitions.
@@ -219,80 +222,133 @@ pub struct EncodeAPI {
     pub lookahead_picture: LookaheadPicture,
 }
 
-fn assert_versions_match(max_supported_version: u32) {
+fn check_versions_match(max_supported_version: u32) -> Result<(), String> {
     let major_version = max_supported_version >> 4;
     let minor_version = max_supported_version & 0b1111;
-    assert!(
-        (major_version, minor_version) >= (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION),
-        "The maximum supported version should be greater or equal than the header version."
-    );
+    if (major_version, minor_version) < (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) {
+        return Err(format!(
+            "NVIDIA driver supports NVENC API {}.{}, but TurboStream requires >= {}.{}",
+            major_version, minor_version, NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn load_nvenc_entry_points() -> Result<
+    (
+        unsafe extern "C" fn(*mut u32) -> NVENCSTATUS,
+        unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS,
+    ),
+    String,
+> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    unsafe {
+        let module = LoadLibraryA(b"nvEncodeAPI64.dll\0".as_ptr());
+        if module.is_null() {
+            return Err("nvEncodeAPI64.dll not found (no NVIDIA driver installed)".to_string());
+        }
+        let get_max_ptr = GetProcAddress(module, b"NvEncodeAPIGetMaxSupportedVersion\0".as_ptr());
+        let create_ptr = GetProcAddress(module, b"NvEncodeAPICreateInstance\0".as_ptr());
+        if get_max_ptr.is_null() || create_ptr.is_null() {
+            return Err("nvEncodeAPI64.dll is missing required NVENC exports".to_string());
+        }
+        let get_max: unsafe extern "C" fn(*mut u32) -> NVENCSTATUS =
+            std::mem::transmute(get_max_ptr);
+        let create_inst: unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS =
+            std::mem::transmute(create_ptr);
+        Ok((get_max, create_inst))
+    }
+}
+
+#[cfg(not(windows))]
+fn load_nvenc_entry_points() -> Result<
+    (
+        unsafe extern "C" fn(*mut u32) -> NVENCSTATUS,
+        unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS,
+    ),
+    String,
+> {
+    Ok((NvEncodeAPIGetMaxSupportedVersion, NvEncodeAPICreateInstance))
 }
 
 impl EncodeAPI {
-    fn new() -> Self {
+    /// Attempt to dynamically load and initialize the NVENC Encode API.
+    /// Returns an `Err` instead of panicking when no NVIDIA driver is present.
+    pub fn try_get() -> Result<&'static Self, String> {
+        ENCODE_API_ONCE
+            .get_or_init(Self::try_new)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn try_new() -> Result<Self, String> {
         const MSG: &str = "The API instance should populate the whole function list.";
 
-        // Check that the driver max supported version matches the version
-        // from the header files. If they do not match, the bindings should be updated.
-        let mut version = 0;
-        unsafe { NvEncodeAPIGetMaxSupportedVersion(&mut version) }
-            .result_without_string()
-            .expect("The pointer to the version should be valid.");
-        assert_versions_match(version);
+        let (get_max_ver, create_instance) = load_nvenc_entry_points()?;
 
-        // Create empty function buffer.
+        let mut version = 0;
+        unsafe { get_max_ver(&mut version) }
+            .result_without_string()
+            .map_err(|e| format!("NvEncodeAPIGetMaxSupportedVersion failed: {e}"))?;
+        check_versions_match(version)?;
+
         let mut function_list = NV_ENCODE_API_FUNCTION_LIST {
             version: NV_ENCODE_API_FUNCTION_LIST_VER,
             ..Default::default()
         };
-        // Create Encode API Instance (populate function buffer).
-        unsafe { NvEncodeAPICreateInstance(&mut function_list) }
+        unsafe { create_instance(&mut function_list) }
             .result_without_string()
-            .expect("The pointer to the function list should be valid.");
+            .map_err(|e| format!("NvEncodeAPICreateInstance failed: {e}"))?;
 
-        Self {
-            open_encode_session: function_list.nvEncOpenEncodeSession.expect(MSG),
-            open_encode_session_ex: function_list.nvEncOpenEncodeSessionEx.expect(MSG),
-            initialize_encoder: function_list.nvEncInitializeEncoder.expect(MSG),
-            reconfigure_encoder: function_list.nvEncReconfigureEncoder.expect(MSG),
-            destroy_encoder: function_list.nvEncDestroyEncoder.expect(MSG),
-            get_encode_guid_count: function_list.nvEncGetEncodeGUIDCount.expect(MSG),
-            get_encode_guids: function_list.nvEncGetEncodeGUIDs.expect(MSG),
-            get_encode_profile_guid_count: function_list.nvEncGetEncodeProfileGUIDCount.expect(MSG),
-            get_encode_profile_guids: function_list.nvEncGetEncodeProfileGUIDs.expect(MSG),
-            get_input_format_count: function_list.nvEncGetInputFormatCount.expect(MSG),
-            get_input_formats: function_list.nvEncGetInputFormats.expect(MSG),
-            get_encode_preset_count: function_list.nvEncGetEncodePresetCount.expect(MSG),
-            get_encode_preset_guids: function_list.nvEncGetEncodePresetGUIDs.expect(MSG),
-            get_encode_preset_config: function_list.nvEncGetEncodePresetConfig.expect(MSG),
-            get_encode_preset_config_ex: function_list.nvEncGetEncodePresetConfigEx.expect(MSG),
-            get_encode_caps: function_list.nvEncGetEncodeCaps.expect(MSG),
-            create_input_buffer: function_list.nvEncCreateInputBuffer.expect(MSG),
-            destroy_input_buffer: function_list.nvEncDestroyInputBuffer.expect(MSG),
-            lock_input_buffer: function_list.nvEncLockInputBuffer.expect(MSG),
-            unlock_input_buffer: function_list.nvEncUnlockInputBuffer.expect(MSG),
-            create_bitstream_buffer: function_list.nvEncCreateBitstreamBuffer.expect(MSG),
-            destroy_bitstream_buffer: function_list.nvEncDestroyBitstreamBuffer.expect(MSG),
-            lock_bitstream: function_list.nvEncLockBitstream.expect(MSG),
-            unlock_bitstream: function_list.nvEncUnlockBitstream.expect(MSG),
-            map_input_resource: function_list.nvEncMapInputResource.expect(MSG),
-            unmap_input_resource: function_list.nvEncUnmapInputResource.expect(MSG),
-            register_resource: function_list.nvEncRegisterResource.expect(MSG),
-            unregister_resource: function_list.nvEncUnregisterResource.expect(MSG),
-            create_mv_buffer: function_list.nvEncCreateMVBuffer.expect(MSG),
-            destroy_mv_buffer: function_list.nvEncDestroyMVBuffer.expect(MSG),
-            encode_picture: function_list.nvEncEncodePicture.expect(MSG),
-            get_encode_stats: function_list.nvEncGetEncodeStats.expect(MSG),
-            get_sequence_params: function_list.nvEncGetSequenceParams.expect(MSG),
-            get_sequence_param_ex: function_list.nvEncGetSequenceParamEx.expect(MSG),
-            register_async_event: function_list.nvEncRegisterAsyncEvent.expect(MSG),
-            unregister_async_event: function_list.nvEncUnregisterAsyncEvent.expect(MSG),
-            invalidate_ref_frames: function_list.nvEncInvalidateRefFrames.expect(MSG),
-            run_motion_estimation_only: function_list.nvEncRunMotionEstimationOnly.expect(MSG),
-            get_last_error_string: function_list.nvEncGetLastErrorString.expect(MSG),
-            set_io_cuda_streams: function_list.nvEncSetIOCudaStreams.expect(MSG),
-            restore_encoder_state: function_list.nvEncRestoreEncoderState.expect(MSG),
-            lookahead_picture: function_list.nvEncLookaheadPicture.expect(MSG),
-        }
+        Ok(Self {
+            open_encode_session: function_list.nvEncOpenEncodeSession.ok_or(MSG)?,
+            open_encode_session_ex: function_list.nvEncOpenEncodeSessionEx.ok_or(MSG)?,
+            initialize_encoder: function_list.nvEncInitializeEncoder.ok_or(MSG)?,
+            reconfigure_encoder: function_list.nvEncReconfigureEncoder.ok_or(MSG)?,
+            destroy_encoder: function_list.nvEncDestroyEncoder.ok_or(MSG)?,
+            get_encode_guid_count: function_list.nvEncGetEncodeGUIDCount.ok_or(MSG)?,
+            get_encode_guids: function_list.nvEncGetEncodeGUIDs.ok_or(MSG)?,
+            get_encode_profile_guid_count: function_list.nvEncGetEncodeProfileGUIDCount.ok_or(MSG)?,
+            get_encode_profile_guids: function_list.nvEncGetEncodeProfileGUIDs.ok_or(MSG)?,
+            get_input_format_count: function_list.nvEncGetInputFormatCount.ok_or(MSG)?,
+            get_input_formats: function_list.nvEncGetInputFormats.ok_or(MSG)?,
+            get_encode_preset_count: function_list.nvEncGetEncodePresetCount.ok_or(MSG)?,
+            get_encode_preset_guids: function_list.nvEncGetEncodePresetGUIDs.ok_or(MSG)?,
+            get_encode_preset_config: function_list.nvEncGetEncodePresetConfig.ok_or(MSG)?,
+            get_encode_preset_config_ex: function_list.nvEncGetEncodePresetConfigEx.ok_or(MSG)?,
+            get_encode_caps: function_list.nvEncGetEncodeCaps.ok_or(MSG)?,
+            create_input_buffer: function_list.nvEncCreateInputBuffer.ok_or(MSG)?,
+            destroy_input_buffer: function_list.nvEncDestroyInputBuffer.ok_or(MSG)?,
+            lock_input_buffer: function_list.nvEncLockInputBuffer.ok_or(MSG)?,
+            unlock_input_buffer: function_list.nvEncUnlockInputBuffer.ok_or(MSG)?,
+            create_bitstream_buffer: function_list.nvEncCreateBitstreamBuffer.ok_or(MSG)?,
+            destroy_bitstream_buffer: function_list.nvEncDestroyBitstreamBuffer.ok_or(MSG)?,
+            lock_bitstream: function_list.nvEncLockBitstream.ok_or(MSG)?,
+            unlock_bitstream: function_list.nvEncUnlockBitstream.ok_or(MSG)?,
+            map_input_resource: function_list.nvEncMapInputResource.ok_or(MSG)?,
+            unmap_input_resource: function_list.nvEncUnmapInputResource.ok_or(MSG)?,
+            register_resource: function_list.nvEncRegisterResource.ok_or(MSG)?,
+            unregister_resource: function_list.nvEncUnregisterResource.ok_or(MSG)?,
+            create_mv_buffer: function_list.nvEncCreateMVBuffer.ok_or(MSG)?,
+            destroy_mv_buffer: function_list.nvEncDestroyMVBuffer.ok_or(MSG)?,
+            encode_picture: function_list.nvEncEncodePicture.ok_or(MSG)?,
+            get_encode_stats: function_list.nvEncGetEncodeStats.ok_or(MSG)?,
+            get_sequence_params: function_list.nvEncGetSequenceParams.ok_or(MSG)?,
+            get_sequence_param_ex: function_list.nvEncGetSequenceParamEx.ok_or(MSG)?,
+            register_async_event: function_list.nvEncRegisterAsyncEvent.ok_or(MSG)?,
+            unregister_async_event: function_list.nvEncUnregisterAsyncEvent.ok_or(MSG)?,
+            invalidate_ref_frames: function_list.nvEncInvalidateRefFrames.ok_or(MSG)?,
+            run_motion_estimation_only: function_list.nvEncRunMotionEstimationOnly.ok_or(MSG)?,
+            get_last_error_string: function_list.nvEncGetLastErrorString.ok_or(MSG)?,
+            set_io_cuda_streams: function_list.nvEncSetIOCudaStreams.ok_or(MSG)?,
+            restore_encoder_state: function_list.nvEncRestoreEncoderState.ok_or(MSG)?,
+            lookahead_picture: function_list.nvEncLookaheadPicture.ok_or(MSG)?,
+        })
     }
 }

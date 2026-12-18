@@ -23,6 +23,7 @@ use crate::{
         NV_ENC_PIC_PARAMS_VER,
         NV_ENC_PIC_STRUCT,
         NV_ENC_PIC_TYPE,
+        NV_ENC_RECONFIGURE_PARAMS,
     },
     EncoderInput,
     EncoderOutput,
@@ -216,6 +217,16 @@ impl Session {
     pub fn end_of_stream(&self) -> Result<(), EncodeError> {
         let mut encode_pic_params = NV_ENC_PIC_PARAMS::end_of_stream();
         unsafe { (ENCODE_API.encode_picture)(self.encoder.ptr, &mut encode_pic_params) }
+            .result(&self.encoder)
+    }
+
+    /// Reconfigure an active NVENC session (e.g. live bitrate or FPS change) without
+    /// destroying the CUDA context or allocating new GPU buffers.
+    pub fn reconfigure(
+        &self,
+        reconfig_params: &mut NV_ENC_RECONFIGURE_PARAMS,
+    ) -> Result<(), EncodeError> {
+        unsafe { (ENCODE_API.reconfigure_encoder)(self.encoder.ptr, reconfig_params) }
             .result(&self.encoder)
     }
 }

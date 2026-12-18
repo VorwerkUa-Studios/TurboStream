@@ -2,16 +2,27 @@ use crate::{ChannelId, PacketFlags, PacketHeader};
 use anyhow::Result;
 use kcp::Kcp;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration};
 
 use tokio::sync::mpsc;
 
-/// Wrapper around KCP to handle reliable input over UDP
+/// Wrapper around KCP to handle reliable input over UDP.
+/// Automatically stops its background update task when all clones are dropped.
 #[derive(Clone)]
 pub struct InputChannel {
     kcp: Arc<Mutex<Kcp<KcpOutput>>>,
+    alive: Arc<AtomicBool>,
+    _guard: Arc<StopOnLastDrop>,
+}
+
+struct StopOnLastDrop(Arc<AtomicBool>);
+impl Drop for StopOnLastDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 struct KcpOutput {
@@ -52,27 +63,40 @@ impl InputChannel {
         let _ = kcp.set_mtu(1200);
 
         let kcp = Arc::new(Mutex::new(kcp));
+        let alive = Arc::new(AtomicBool::new(true));
 
-        // Start KCP update loop
+        // Start KCP update loop (exits cleanly once all InputChannel clones are dropped)
         let kcp_clone = kcp.clone();
+        let alive_clone = alive.clone();
         tokio::spawn(async move {
-            loop {
+            while alive_clone.load(Ordering::Relaxed) {
                 let current_time = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis() as u32;
 
                 let mut kcp = kcp_clone.lock().await;
-                kcp.update(current_time).unwrap();
+                if kcp.update(current_time).is_err() {
+                    break;
+                }
                 let next_update = kcp.check(current_time);
                 drop(kcp);
 
-                let wait_ms = (next_update.saturating_sub(current_time)).max(10);
+                let wait_ms = next_update.saturating_sub(current_time).clamp(10, 50);
                 sleep(Duration::from_millis(wait_ms as u64)).await;
             }
         });
 
-        Self { kcp }
+        let guard = Arc::new(StopOnLastDrop(alive.clone()));
+        Self {
+            kcp,
+            alive,
+            _guard: guard,
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.alive.store(false, Ordering::SeqCst);
     }
 
     /// Feeds incoming UDP payload into KCP

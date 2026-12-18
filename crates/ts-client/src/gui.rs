@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ts_protocol::{
     client_pair_with_pin, load_client_config, save_client_config, ClientConfig, QualityPreset,
-    SavedHostProfile, VideoCodec,
+    ResolutionMode, SavedHostProfile, VideoCodec, MAX_BITRATE_MBPS, MAX_RESOLUTION_HEIGHT,
+    MAX_RESOLUTION_WIDTH, MIN_BITRATE_MBPS, MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH,
+    STANDARD_FPS_OPTIONS,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -16,6 +18,8 @@ pub struct ClientLiveTelemetry {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub using_virtual_display: bool,
     pub target_fps: u32,
     pub actual_fps: u32,
     pub bitrate_mbps: u32,
@@ -76,6 +80,9 @@ struct ClientGuiApp {
     form_secret: String,
     form_codec: VideoCodec,
     form_preset: QualityPreset,
+    form_res_mode: ResolutionMode,
+    form_custom_w: u32,
+    form_custom_h: u32,
     form_fps: u32,
     form_bitrate: u32,
     form_windowed: bool,
@@ -100,8 +107,19 @@ impl ClientGuiApp {
         let caps = probe_client_capabilities();
         let audio_devs = enumerate_audio_devices();
 
-        let default_fps = if caps.recommended_preset == QualityPreset::UltraLowLatency { 120 } else { 60 };
-        let default_bitrate = if caps.recommended_preset == QualityPreset::UltraLowLatency { 30 } else { 15 };
+        let (default_codec, default_fps, default_bitrate) = caps.recommended_preset.resolve(
+            if !caps.hw_codecs.is_empty() {
+                &caps.hw_codecs
+            } else {
+                &caps.supported_codecs
+            },
+            1920,
+            1080,
+            60,
+            VideoCodec::Auto,
+            60,
+            20,
+        );
 
         let mut app = Self {
             rt,
@@ -116,8 +134,11 @@ impl ClientGuiApp {
             form_port: 9870,
             form_pin: String::new(),
             form_secret: String::new(),
-            form_codec: VideoCodec::Auto,
-            form_preset: caps.recommended_preset,
+            form_codec: default_codec,
+            form_preset: QualityPreset::Auto,
+            form_res_mode: ResolutionMode::MatchClient,
+            form_custom_w: 1920,
+            form_custom_h: 1080,
             form_fps: default_fps,
             form_bitrate: default_bitrate,
             form_windowed: false,
@@ -153,6 +174,9 @@ impl ClientGuiApp {
         self.form_secret = p.secret.clone();
         self.form_codec = p.preferred_codec;
         self.form_preset = p.quality_preset;
+        self.form_res_mode = p.resolution_mode;
+        self.form_custom_w = p.custom_width;
+        self.form_custom_h = p.custom_height;
         self.form_fps = p.fps;
         self.form_bitrate = p.bitrate_mbps;
         self.form_windowed = p.windowed;
@@ -196,8 +220,11 @@ impl ClientGuiApp {
             secret: self.form_secret.trim().to_string(),
             preferred_codec: self.form_codec,
             quality_preset: self.form_preset,
+            resolution_mode: self.form_res_mode,
+            custom_width: self.form_custom_w.clamp(MIN_RESOLUTION_WIDTH, MAX_RESOLUTION_WIDTH),
+            custom_height: self.form_custom_h.clamp(MIN_RESOLUTION_HEIGHT, MAX_RESOLUTION_HEIGHT),
             fps: self.form_fps,
-            bitrate_mbps: self.form_bitrate,
+            bitrate_mbps: self.form_bitrate.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS),
             windowed: self.form_windowed,
         };
 
@@ -490,6 +517,9 @@ impl ClientGuiApp {
                             let pin = self.form_pin.trim().to_string();
                             let codec = self.form_codec;
                             let preset = self.form_preset;
+                            let res_mode = self.form_res_mode;
+                            let custom_w = self.form_custom_w;
+                            let custom_h = self.form_custom_h;
                             let fps = self.form_fps;
                             let bitrate = self.form_bitrate;
                             let windowed = self.form_windowed;
@@ -513,6 +543,9 @@ impl ClientGuiApp {
                                             secret: token,
                                             preferred_codec: codec,
                                             quality_preset: preset,
+                                            resolution_mode: res_mode,
+                                            custom_width: custom_w,
+                                            custom_height: custom_h,
                                             fps,
                                             bitrate_mbps: bitrate,
                                             windowed,
@@ -536,20 +569,34 @@ impl ClientGuiApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Codec:");
-                    egui::ComboBox::from_id_salt("cli_codec")
-                        .selected_text(self.form_codec.as_str())
+                    ui.label("Resolution:");
+                    egui::ComboBox::from_id_salt("cli_res_mode")
+                        .selected_text(self.form_res_mode.as_str())
                         .show_ui(ui, |ui| {
-                            for c in [VideoCodec::Auto, VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
-                                if ui.selectable_value(&mut self.form_codec, c, c.as_str()).changed() {
-                                    if self.form_preset != QualityPreset::Auto {
-                                        self.form_preset = QualityPreset::Custom;
-                                    }
+                            for m in [
+                                ResolutionMode::MatchClient,
+                                ResolutionMode::HostNative,
+                                ResolutionMode::Custom,
+                            ] {
+                                if ui.selectable_value(&mut self.form_res_mode, m, m.as_str()).changed() {
                                     form_changed = true;
                                 }
                             }
                         });
                 });
+                if self.form_res_mode == ResolutionMode::Custom {
+                    ui.horizontal(|ui| {
+                        ui.label("Size:");
+                        if ui.add(egui::DragValue::new(&mut self.form_custom_w).range(MIN_RESOLUTION_WIDTH..=MAX_RESOLUTION_WIDTH)).changed() {
+                            form_changed = true;
+                        }
+                        ui.label("x");
+                        if ui.add(egui::DragValue::new(&mut self.form_custom_h).range(MIN_RESOLUTION_HEIGHT..=MAX_RESOLUTION_HEIGHT)).changed() {
+                            form_changed = true;
+                        }
+                    });
+                }
+
                 ui.horizontal(|ui| {
                     ui.label("Preset:");
                     egui::ComboBox::from_id_salt("cli_preset")
@@ -563,53 +610,69 @@ impl ClientGuiApp {
                                 QualityPreset::Custom,
                             ] {
                                 if ui.selectable_value(&mut self.form_preset, p, p.as_str()).changed() {
-                                    match p {
-                                        QualityPreset::LegacyLowSpec => {
-                                            self.form_codec = VideoCodec::H264;
-                                            self.form_fps = 60;
-                                            self.form_bitrate = 12;
-                                        }
-                                        QualityPreset::Balanced => {
-                                            self.form_codec = if self.caps.supported_codecs.contains(&VideoCodec::Hevc) {
-                                                VideoCodec::Hevc
-                                            } else {
-                                                VideoCodec::H264
-                                            };
-                                            self.form_fps = 60;
-                                            self.form_bitrate = 20;
-                                        }
-                                        QualityPreset::UltraLowLatency => {
-                                            self.form_codec = self.caps.supported_codecs.first().copied().unwrap_or(VideoCodec::H264);
-                                            self.form_fps = 120;
-                                            self.form_bitrate = 35;
-                                        }
-                                        _ => {}
+                                    if p == QualityPreset::Auto {
+                                        self.form_codec = VideoCodec::Auto;
+                                    } else if let Some(spec) = p.spec() {
+                                        let hw = if !self.caps.hw_codecs.is_empty() {
+                                            &self.caps.hw_codecs
+                                        } else {
+                                            &self.caps.supported_codecs
+                                        };
+                                        let (c, f, b) = p.resolve(
+                                            hw,
+                                            self.form_custom_w,
+                                            self.form_custom_h,
+                                            60,
+                                            spec.preferred_codec,
+                                            spec.fps,
+                                            spec.bitrate_mbps_1080p60,
+                                        );
+                                        self.form_codec = c;
+                                        self.form_fps = f;
+                                        self.form_bitrate = b;
                                     }
                                     form_changed = true;
                                 }
                             }
                         });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("FPS:");
-                    for f in [30u32, 60, 90, 120, 144] {
-                        if ui.selectable_value(&mut self.form_fps, f, format!("{}", f)).changed() {
-                            if self.form_preset != QualityPreset::Auto {
-                                self.form_preset = QualityPreset::Custom;
+
+                let manual_enabled = self.form_preset == QualityPreset::Custom;
+                ui.add_enabled_ui(manual_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Codec:");
+                        egui::ComboBox::from_id_salt("cli_codec")
+                            .selected_text(self.form_codec.as_str())
+                            .show_ui(ui, |ui| {
+                                for c in [VideoCodec::Auto, VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+                                    if ui.selectable_value(&mut self.form_codec, c, c.as_str()).changed() {
+                                        form_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("FPS:");
+                        for f in STANDARD_FPS_OPTIONS {
+                            if ui.selectable_value(&mut self.form_fps, f, format!("{}", f)).changed() {
+                                form_changed = true;
                             }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Bitrate (Mbps):");
+                        if ui.add(egui::Slider::new(&mut self.form_bitrate, MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS)).changed() {
                             form_changed = true;
                         }
-                    }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Bitrate (Mbps):");
-                    if ui.add(egui::Slider::new(&mut self.form_bitrate, 2..=120)).changed() {
-                        if self.form_preset != QualityPreset::Auto {
-                            self.form_preset = QualityPreset::Custom;
-                        }
-                        form_changed = true;
+                if !manual_enabled {
+                    if self.form_preset == QualityPreset::Auto {
+                        ui.weak("Auto selects the best common HW codec, your screen Hz, and optimal bitrate.");
+                    } else {
+                        ui.weak("Preset manages codec/FPS/bitrate automatically. Switch to Custom (Manual) to tune.");
                     }
-                });
+                }
 
                 if form_changed && self.edit_id.is_some() && !self.form_ip.trim().is_empty() {
                     let _ = self.save_current_form();
@@ -637,9 +700,14 @@ impl ClientGuiApp {
             ui.group(|ui| {
                 ui.heading("Live Stream Controls & Telemetry");
                 if let Some(t) = self.live_telemetry.lock().unwrap().clone() {
+                    let vdisp_tag = if t.using_virtual_display {
+                        " [Virtual Display]"
+                    } else {
+                        ""
+                    };
                     ui.label(format!(
-                        "Stream: {}x{} | {} | Target {} fps (Actual {} fps) | {} Mbps",
-                        t.width, t.height, t.codec, t.target_fps, t.actual_fps, t.bitrate_mbps
+                        "Stream: {}x{}{} | {} | Target {} fps (Actual {} fps) | {} Mbps",
+                        t.width, t.height, vdisp_tag, t.codec, t.target_fps, t.actual_fps, t.bitrate_mbps
                     ));
                     ui.horizontal(|ui| {
                         let is_sw = t.decoder_backend.contains("Software");
@@ -668,7 +736,8 @@ impl ClientGuiApp {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Bitrate (Mbps):");
-                    if ui.add(egui::Slider::new(&mut self.live_bitrate, 2..=120)).changed() {
+                    let slider_resp = ui.add(egui::Slider::new(&mut self.live_bitrate, MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS));
+                    if slider_resp.drag_stopped() || (slider_resp.changed() && !slider_resp.dragged()) {
                         self.send_live_ipc(ClientLiveIpc::SetHostBitrate(self.live_bitrate));
                         if let Some(ref eid) = self.edit_id {
                             if let Some(slot) = self.cfg.hosts.iter_mut().find(|h| &h.id == eid) {
@@ -682,13 +751,18 @@ impl ClientGuiApp {
                     if ui.add(egui::DragValue::new(&mut self.live_display_idx).range(0..=8)).changed() {
                         self.send_live_ipc(ClientLiveIpc::SetHostDisplay(self.live_display_idx));
                     }
-                    if ui.button("Apply FPS").clicked() {
-                        self.send_live_ipc(ClientLiveIpc::SetHostFps(self.live_fps));
-                        if let Some(ref eid) = self.edit_id {
-                            if let Some(slot) = self.cfg.hosts.iter_mut().find(|h| &h.id == eid) {
-                                slot.fps = self.live_fps;
-                                self.form_fps = self.live_fps;
-                                let _ = save_client_config(&self.cfg);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("FPS:");
+                    for f in STANDARD_FPS_OPTIONS {
+                        if ui.selectable_value(&mut self.live_fps, f, format!("{}", f)).changed() {
+                            self.send_live_ipc(ClientLiveIpc::SetHostFps(self.live_fps));
+                            if let Some(ref eid) = self.edit_id {
+                                if let Some(slot) = self.cfg.hosts.iter_mut().find(|h| &h.id == eid) {
+                                    slot.fps = self.live_fps;
+                                    self.form_fps = self.live_fps;
+                                    let _ = save_client_config(&self.cfg);
+                                }
                             }
                         }
                     }
@@ -804,7 +878,16 @@ impl ClientGuiApp {
             ui.label(format!("Hardware Tier: {}", self.caps.hardware_tier.as_str()));
             ui.label(format!("Recommended Preset: {}", self.caps.recommended_preset.as_str()));
             let codecs: Vec<&str> = self.caps.supported_codecs.iter().map(|c| c.as_str()).collect();
-            ui.label(format!("Supported Codecs: {}", codecs.join(", ")));
+            let hw_codecs: Vec<&str> = self.caps.hw_codecs.iter().map(|c| c.as_str()).collect();
+            ui.label(format!("Supported Codecs (All): {}", codecs.join(", ")));
+            ui.label(format!(
+                "Hardware-Decoded Codecs: {}",
+                if hw_codecs.is_empty() {
+                    "None (Software fallback)".to_string()
+                } else {
+                    hw_codecs.join(", ")
+                }
+            ));
 
             ui.add_space(8.0);
             if ui

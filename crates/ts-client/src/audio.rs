@@ -181,20 +181,49 @@ impl AudioSystem {
                     *active_out_label.lock().unwrap() = dev_name.clone();
                     tracing::info!("Playing game audio on: {}", dev_name);
 
+                    let supported_out = device.default_output_config().ok();
+                    let (out_channels, out_rate) = match supported_out {
+                        Some(ref c) => (c.channels().max(1), c.sample_rate().max(8000)),
+                        None => (2, SAMPLE_RATE),
+                    };
                     let game_config = StreamConfig {
-                        channels: 2,
-                        sample_rate: SAMPLE_RATE,
+                        channels: out_channels,
+                        sample_rate: out_rate,
                         buffer_size: cpal::BufferSize::Default,
                     };
 
                     let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
                     let cons_cb = cons_out.clone();
+                    let out_ch = out_channels as usize;
+                    let step = SAMPLE_RATE as f64 / out_rate as f64;
+                    let mut phase = 0.0f64;
+                    let mut cur_l = 0.0f32;
+                    let mut cur_r = 0.0f32;
                     let stream_res = device.build_output_stream(
                         game_config,
                         move |data: &mut [f32], _: &_| {
                             if let Ok(mut c) = cons_cb.try_lock() {
-                                for sample in data.iter_mut() {
-                                    *sample = c.try_pop().unwrap_or(0.0);
+                                for frame in data.chunks_mut(out_ch) {
+                                    if out_rate == SAMPLE_RATE {
+                                        cur_l = c.try_pop().unwrap_or(0.0);
+                                        cur_r = c.try_pop().unwrap_or(0.0);
+                                    } else {
+                                        while phase >= 1.0 {
+                                            cur_l = c.try_pop().unwrap_or(0.0);
+                                            cur_r = c.try_pop().unwrap_or(0.0);
+                                            phase -= 1.0;
+                                        }
+                                        phase += step;
+                                    }
+                                    if out_ch == 1 {
+                                        frame[0] = (cur_l + cur_r) * 0.5;
+                                    } else {
+                                        frame[0] = cur_l;
+                                        frame[1] = cur_r;
+                                        for extra in &mut frame[2..] {
+                                            *extra = 0.0;
+                                        }
+                                    }
                                 }
                             } else {
                                 data.fill(0.0);

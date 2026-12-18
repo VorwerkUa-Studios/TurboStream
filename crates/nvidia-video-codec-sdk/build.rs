@@ -61,7 +61,13 @@ fn main() {
     }
     rerun_if_changed();
 
-    // Link to libraries.
+    // On Windows, nvEncodeAPI64.dll is loaded dynamically at runtime via LoadLibraryA/GetProcAddress
+    // so hosts without NVIDIA GPUs/drivers can still start and fall back to Windows Media Foundation.
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+        return;
+    }
+
+    // Link to libraries on Unix.
     println!("cargo:rustc-link-lib={}", NVENC_LIB.0);
     println!("cargo:rustc-link-lib={}", NVDEC_LIB.0);
 

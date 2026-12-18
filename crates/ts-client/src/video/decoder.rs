@@ -3,7 +3,10 @@ use ts_protocol::{HardwareTier, QualityPreset, VideoCodec};
 
 #[derive(Debug, Clone)]
 pub struct ClientHardwareCapabilities {
+    /// All codecs this client can decode (hardware or software fallback).
     pub supported_codecs: Vec<VideoCodec>,
+    /// Subset of codecs that have true hardware-accelerated decoding.
+    pub hw_codecs: Vec<VideoCodec>,
     pub recommended_preset: QualityPreset,
     pub hardware_tier: HardwareTier,
     pub decoder_backend: String,
@@ -42,7 +45,7 @@ mod win_mft {
         IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MFCreateMediaType,
         MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx, MFVideoFormat_AV1,
         MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_DECODER,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
         MF_API_VERSION, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
@@ -106,6 +109,17 @@ mod win_mft {
             let hw_hevc = has_decoder_mft(MFVideoFormat_HEVC, true);
             let hw_h264 = has_decoder_mft(MFVideoFormat_H264, true);
 
+            let mut hw_codecs = Vec::new();
+            if hw_av1 {
+                hw_codecs.push(VideoCodec::Av1);
+            }
+            if hw_hevc {
+                hw_codecs.push(VideoCodec::Hevc);
+            }
+            if hw_h264 {
+                hw_codecs.push(VideoCodec::H264);
+            }
+
             let mut supported = Vec::new();
             if hw_av1 || has_decoder_mft(MFVideoFormat_AV1, false) {
                 supported.push(VideoCodec::Av1);
@@ -121,11 +135,17 @@ mod win_mft {
                     QualityPreset::UltraLowLatency,
                     "Windows Media Foundation (HW AV1/HEVC/H.264)".to_string(),
                 )
-            } else if hw_hevc || hw_h264 {
+            } else if hw_hevc {
                 (
                     HardwareTier::Balanced,
                     QualityPreset::Balanced,
                     "Windows Media Foundation (HW HEVC/H.264)".to_string(),
+                )
+            } else if hw_h264 {
+                (
+                    HardwareTier::Balanced,
+                    QualityPreset::LegacyLowSpec,
+                    "Windows Media Foundation (HW H.264)".to_string(),
                 )
             } else {
                 (
@@ -137,6 +157,7 @@ mod win_mft {
 
             ClientHardwareCapabilities {
                 supported_codecs: supported,
+                hw_codecs,
                 recommended_preset: preset,
                 hardware_tier: tier,
                 decoder_backend: backend,
@@ -156,7 +177,7 @@ mod win_mft {
     unsafe impl Send for VideoDecoder {}
 
     impl VideoDecoder {
-        pub fn new(codec: VideoCodec, width: u32, height: u32, _force_software: bool) -> Result<Self> {
+        pub fn new(codec: VideoCodec, width: u32, height: u32, force_software: bool) -> Result<Self> {
             let subtype = match codec {
                 VideoCodec::Av1 => MFVideoFormat_AV1,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -173,22 +194,42 @@ mod win_mft {
                 };
                 let mut activate: *mut Option<IMFActivate> = std::ptr::null_mut();
                 let mut count = 0u32;
-                let flags = MFT_ENUM_FLAG_HARDWARE
-                    | MFT_ENUM_FLAG_SYNCMFT
-                    | MFT_ENUM_FLAG_ASYNCMFT
-                    | MFT_ENUM_FLAG_SORTANDFILTER;
+                let mut used_hw = false;
 
-                MFTEnumEx(
-                    MFT_CATEGORY_VIDEO_DECODER,
-                    flags,
-                    Some(&in_info),
-                    None,
-                    &mut activate,
-                    &mut count,
-                )?;
+                if !force_software {
+                    let hw_flags = MFT_ENUM_FLAG_HARDWARE
+                        | MFT_ENUM_FLAG_SYNCMFT
+                        | MFT_ENUM_FLAG_SORTANDFILTER;
+                    let _ = MFTEnumEx(
+                        MFT_CATEGORY_VIDEO_DECODER,
+                        hw_flags,
+                        Some(&in_info),
+                        None,
+                        &mut activate,
+                        &mut count,
+                    );
+                    if count > 0 && !activate.is_null() {
+                        used_hw = true;
+                    } else if !activate.is_null() {
+                        CoTaskMemFree(Some(activate as *const _));
+                        activate = std::ptr::null_mut();
+                    }
+                }
 
                 if count == 0 || activate.is_null() {
-                    return Err(anyhow!("No Windows decoder MFT found for {:?}", codec));
+                    let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+                    MFTEnumEx(
+                        MFT_CATEGORY_VIDEO_DECODER,
+                        sw_flags,
+                        Some(&in_info),
+                        None,
+                        &mut activate,
+                        &mut count,
+                    )?;
+                }
+
+                if count == 0 || activate.is_null() {
+                    return Err(anyhow!("No synchronous Windows decoder MFT found for {:?}", codec));
                 }
 
                 let mut selected: Option<IMFTransform> = None;
@@ -220,8 +261,7 @@ mod win_mft {
                 let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                 let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-                let is_hw = has_decoder_mft(subtype, true);
-                let backend = if is_hw {
+                let backend = if used_hw {
                     "Windows MFT (Hardware)".to_string()
                 } else {
                     "Windows MFT (Software)".to_string()
@@ -345,8 +385,19 @@ mod win_mft {
                                 let uv_size = stride * (h / 2);
 
                                 if raw.len() >= y_size + uv_size {
-                                    let (mut y_data, mut uv_data) = match recycle_buf.as_ref() {
-                                        Some((y, uv)) => (Vec::with_capacity(y.capacity().max(y_size)), Vec::with_capacity(uv.capacity().max(uv_size))),
+                                    // Actually reuse recycled Vec allocations instead of reallocating every frame.
+                                    let (mut y_data, mut uv_data) = match recycle_buf.take() {
+                                        Some((mut y, mut uv)) => {
+                                            y.clear();
+                                            uv.clear();
+                                            if y.capacity() < y_size {
+                                                y.reserve(y_size);
+                                            }
+                                            if uv.capacity() < uv_size {
+                                                uv.reserve(uv_size);
+                                            }
+                                            (y, uv)
+                                        }
                                         None => (Vec::with_capacity(y_size), Vec::with_capacity(uv_size)),
                                     };
                                     y_data.extend_from_slice(&raw[..y_size]);
@@ -495,18 +546,22 @@ mod linux_ffmpeg {
     }
 
     fn probe_cuda_av1_support() -> bool {
-        // Query NVIDIA GPU name/generation; RTX 40xx/50xx (Ada/Blackwell) supports AV1 NVDEC
+        // Ampere (RTX 30xx), Ada (RTX 40xx), Blackwell (RTX 50xx) and newer support AV1 NVDEC.
         if let Ok(out) = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu=name", "--format=csv,noheader"])
             .output()
         {
             if out.status.success() {
                 let name = String::from_utf8_lossy(&out.stdout).to_uppercase();
-                return name.contains("RTX 40")
+                return name.contains("RTX 30")
+                    || name.contains("RTX 40")
                     || name.contains("RTX 50")
                     || name.contains("RTX 60")
                     || name.contains("ADA")
-                    || name.contains("BLACKWELL");
+                    || name.contains("BLACKWELL")
+                    || name.contains("AMPERE")
+                    || name.contains("L4")
+                    || name.contains("L40");
             }
         }
         false
@@ -515,7 +570,7 @@ mod linux_ffmpeg {
     pub fn probe() -> ClientHardwareCapabilities {
         let _ = ffmpeg::init();
 
-        // 1. Check NVIDIA CUDA / NVDEC (RTX 5060, GTX/RTX series)
+        // 1. Check NVIDIA CUDA / NVDEC
         if let Some((ctx, dev)) = try_create_hw_device(
             ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
             &[None],
@@ -524,19 +579,20 @@ mod linux_ffmpeg {
                 let mut c = ctx;
                 ffmpeg::sys::av_buffer_unref(&mut c);
             }
-            let mut codecs = Vec::new();
+            let mut hw_codecs = Vec::new();
             let has_av1 = probe_cuda_av1_support()
                 && codec_supports_hw_type(ffmpeg::codec::Id::AV1, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA);
             if has_av1 {
-                codecs.push(VideoCodec::Av1);
+                hw_codecs.push(VideoCodec::Av1);
             }
             if codec_supports_hw_type(ffmpeg::codec::Id::HEVC, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA) {
-                codecs.push(VideoCodec::Hevc);
+                hw_codecs.push(VideoCodec::Hevc);
             }
-            codecs.push(VideoCodec::H264);
+            hw_codecs.push(VideoCodec::H264);
 
             return ClientHardwareCapabilities {
-                supported_codecs: codecs,
+                supported_codecs: hw_codecs.clone(),
+                hw_codecs,
                 recommended_preset: if has_av1 {
                     QualityPreset::UltraLowLatency
                 } else {
@@ -551,12 +607,12 @@ mod linux_ffmpeg {
             };
         }
 
-        // 2. Check VA-API (Intel HD / Iris / AMD Radeon / Hybrid DRM nodes)
+        // 2. Check VA-API (prefer primary renderD128, then secondary renderD129, then default)
         if let Some((ctx, dev)) = try_create_hw_device(
             ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
             &[
-                Some("/dev/dri/renderD129"),
                 Some("/dev/dri/renderD128"),
+                Some("/dev/dri/renderD129"),
                 None,
             ],
         ) {
@@ -564,20 +620,23 @@ mod linux_ffmpeg {
                 let mut c = ctx;
                 ffmpeg::sys::av_buffer_unref(&mut c);
             }
-            // Verify actual hardware profiles via vainfo so older GPUs (e.g. Broadwell HD 5500)
-            // never claim HEVC/AV1 and accidentally fall back to slow CPU decoding!
-            let codecs = probe_vaapi_codecs_with_vainfo(&dev).unwrap_or_else(|| vec![VideoCodec::H264]);
+            let hw_codecs = probe_vaapi_codecs_with_vainfo(&dev).unwrap_or_else(|| vec![VideoCodec::H264]);
 
-            let has_av1 = codecs.contains(&VideoCodec::Av1);
-            let has_hevc = codecs.contains(&VideoCodec::Hevc);
+            let has_av1 = hw_codecs.contains(&VideoCodec::Av1);
+            let has_hevc = hw_codecs.contains(&VideoCodec::Hevc);
             return ClientHardwareCapabilities {
-                supported_codecs: codecs,
-                recommended_preset: if has_av1 || has_hevc {
+                supported_codecs: hw_codecs.clone(),
+                hw_codecs,
+                recommended_preset: if has_av1 {
+                    QualityPreset::UltraLowLatency
+                } else if has_hevc {
                     QualityPreset::Balanced
                 } else {
                     QualityPreset::LegacyLowSpec
                 },
-                hardware_tier: if has_av1 || has_hevc {
+                hardware_tier: if has_av1 {
+                    HardwareTier::Ultra
+                } else if has_hevc {
                     HardwareTier::Balanced
                 } else {
                     HardwareTier::Legacy
@@ -586,7 +645,7 @@ mod linux_ffmpeg {
             };
         }
 
-        // 3. Check Vulkan Video (only advertise H.264 unless HEVC/AV1 is explicitly probed)
+        // 3. Check Vulkan Video and probe supported HW codecs via FFmpeg hw_config
         if let Some((ctx, dev)) = try_create_hw_device(
             ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
             &[None],
@@ -595,10 +654,33 @@ mod linux_ffmpeg {
                 let mut c = ctx;
                 ffmpeg::sys::av_buffer_unref(&mut c);
             }
+            let mut hw_codecs = Vec::new();
+            for (codec, id) in [
+                (VideoCodec::Av1, ffmpeg::codec::Id::AV1),
+                (VideoCodec::Hevc, ffmpeg::codec::Id::HEVC),
+                (VideoCodec::H264, ffmpeg::codec::Id::H264),
+            ] {
+                if codec_supports_hw_type(id, ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN) {
+                    hw_codecs.push(codec);
+                }
+            }
+            if hw_codecs.is_empty() {
+                hw_codecs.push(VideoCodec::H264);
+            }
+            let has_hevc = hw_codecs.contains(&VideoCodec::Hevc);
             return ClientHardwareCapabilities {
-                supported_codecs: vec![VideoCodec::H264],
-                recommended_preset: QualityPreset::Balanced,
-                hardware_tier: HardwareTier::Balanced,
+                supported_codecs: hw_codecs.clone(),
+                hw_codecs,
+                recommended_preset: if has_hevc {
+                    QualityPreset::Balanced
+                } else {
+                    QualityPreset::LegacyLowSpec
+                },
+                hardware_tier: if has_hevc {
+                    HardwareTier::Balanced
+                } else {
+                    HardwareTier::Legacy
+                },
                 decoder_backend: format!("Vulkan Video ({})", dev),
             };
         }
@@ -606,6 +688,7 @@ mod linux_ffmpeg {
         // 4. Software CPU fallback
         ClientHardwareCapabilities {
             supported_codecs: vec![VideoCodec::H264],
+            hw_codecs: Vec::new(),
             recommended_preset: QualityPreset::LegacyLowSpec,
             hardware_tier: HardwareTier::Legacy,
             decoder_backend: "Software CPU (FFmpeg)".to_string(),
@@ -793,15 +876,21 @@ mod linux_ffmpeg {
 
                     let (mut y_data, mut uv_data) = match recycle_buf {
                         Some((mut y, mut uv)) => {
-                            y.resize(y_size, 0);
-                            uv.resize(uv_size, 0);
+                            y.clear();
+                            uv.clear();
+                            if y.capacity() < y_size {
+                                y.reserve(y_size);
+                            }
+                            if uv.capacity() < uv_size {
+                                uv.reserve(uv_size);
+                            }
                             (y, uv)
                         }
-                        None => (vec![0u8; y_size], vec![0u8; uv_size]),
+                        None => (Vec::with_capacity(y_size), Vec::with_capacity(uv_size)),
                     };
 
-                    std::ptr::copy_nonoverlapping((*out_frame).data[0], y_data.as_mut_ptr(), y_size);
-                    std::ptr::copy_nonoverlapping((*out_frame).data[1], uv_data.as_mut_ptr(), uv_size);
+                    y_data.extend_from_slice(std::slice::from_raw_parts((*out_frame).data[0], y_size));
+                    uv_data.extend_from_slice(std::slice::from_raw_parts((*out_frame).data[1], uv_size));
 
                     Ok(Some(DecodedFrame::Nv12 {
                         y_data,

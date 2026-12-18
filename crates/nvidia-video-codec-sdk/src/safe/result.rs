@@ -119,6 +119,10 @@ pub struct EncodeError {
 }
 
 impl EncodeError {
+    pub(crate) fn new(kind: ErrorKind, string: Option<String>) -> Self {
+        Self { kind, string }
+    }
+
     /// Getter for the error kind.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {

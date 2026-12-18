@@ -378,13 +378,16 @@ pub fn run_service_dispatcher(worker_args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn install_system_service(_port: u16, _bitrate: u32, _fps: u32, _bind: &str) -> Result<PathBuf> {
+pub fn install_system_service(in_place: bool) -> Result<PathBuf> {
     use std::process::Command;
 
-    // 1. Copy binary to C:\Program Files\TurboStream\ts-host.exe (protected from non-admin tampering)
-    std::fs::create_dir_all(PROGRAM_FILES_DIR)?;
     let current_exe = std::env::current_exe()?;
-    let target_exe = PathBuf::from(INSTALLED_EXE_PATH);
+    let target_exe = if in_place {
+        current_exe.clone()
+    } else {
+        std::fs::create_dir_all(PROGRAM_FILES_DIR)?;
+        PathBuf::from(INSTALLED_EXE_PATH)
+    };
 
     // Disable failure recovery before stopping so SCM doesn't race-restart during update
     let _ = Command::new("sc")
@@ -490,7 +493,11 @@ pub fn install_system_service(_port: u16, _bitrate: u32, _fps: u32, _bind: &str)
         std::thread::sleep(std::time::Duration::from_millis(600));
     }
     if !started {
-        tracing::warn!("Service created, start returned: {}", last_start_err);
+        return Err(anyhow!(
+            "Service '{}' was created, but failed to start: {}",
+            SERVICE_NAME,
+            last_start_err.trim()
+        ));
     }
 
     Ok(target_exe)
