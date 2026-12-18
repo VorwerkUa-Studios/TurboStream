@@ -62,7 +62,8 @@ path = "tests/blanks.rs"
 
 [dependencies.cudarc]
 version = "0.16.4"
-features = ["cuda-version-from-build-system"]
+default-features = false
+features = ["std", "driver", "dynamic-loading", "cuda-12020"]
 
 [dependencies.lazy_static]
 version = "1.5.0"
