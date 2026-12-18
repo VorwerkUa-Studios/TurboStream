@@ -70,11 +70,10 @@ mod win_mft {
         let mut activate: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
         let flags = if hw_only {
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
         } else {
             MFT_ENUM_FLAG_HARDWARE
                 | MFT_ENUM_FLAG_SYNCMFT
-                | MFT_ENUM_FLAG_ASYNCMFT
                 | MFT_ENUM_FLAG_SORTANDFILTER
         };
 
@@ -328,7 +327,7 @@ mod win_mft {
         pub fn decode_recycled(
             &mut self,
             nal_data: &[u8],
-            recycle_buf: Option<(Vec<u8>, Vec<u8>)>,
+            mut recycle_buf: Option<(Vec<u8>, Vec<u8>)>,
         ) -> Result<Option<DecodedFrame>> {
             if nal_data.is_empty() {
                 return Ok(None);
