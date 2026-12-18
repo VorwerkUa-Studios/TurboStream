@@ -308,8 +308,7 @@ fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut [u8]) {
     for y in (0..even_h).step_by(2) {
         let row0 = &bgra[y * bgra_stride..(y + 1) * bgra_stride];
         let row1 = &bgra[(y + 1) * bgra_stride..(y + 2) * bgra_stride];
-        let y_row0 = &mut y_plane[y * w..(y + 1) * w];
-        let y_row1 = &mut y_plane[(y + 1) * w..(y + 2) * w];
+        let (y_row0, y_row1) = y_plane[y * w..(y + 2) * w].split_at_mut(w);
         let uv_row = &mut uv_plane[(y / 2) * w..(y / 2 + 1) * w];
 
         for x in (0..even_w).step_by(2) {

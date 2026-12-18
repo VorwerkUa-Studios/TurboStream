@@ -121,7 +121,7 @@ impl NvencEncoder {
         let encoder = Encoder::initialize_with_cuda(cuda_ctx.clone())
             .map_err(|e| anyhow::anyhow!("Failed to init NVENC: {}", e))?;
 
-        let mut preset_config = encoder
+        let preset_config = encoder
             .get_preset_config(encode_guid, preset_guid, tuning)
             .map_err(|e| anyhow::anyhow!("Failed to get NVENC preset config: {}", e))?;
 
